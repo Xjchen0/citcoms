@@ -756,6 +756,9 @@ void read_initial_settings(struct All_variables *E)
   input_string("mg_mode",E->control.mg_mode,"fmg",m);
   input_string("mg_smoother",E->control.mg_smoother,"scalar_gs",m);
   input_string("coarse_solver",E->control.coarse_solver,"gs",m);
+  input_boolean("stokes_failsafe",&(E->control.stokes_failsafe),"off",m);
+  input_double("stokes_max_div",&(E->control.stokes_max_div),"0.5,0.0,1e6",m);
+  input_boolean("stokes_extrapolate",&(E->control.stokes_extrapolate),"off",m);
 
   input_boolean("force_iteration",&(E->control.force_iteration),"off",m);
 

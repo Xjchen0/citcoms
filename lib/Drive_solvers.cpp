@@ -27,9 +27,46 @@
  */
 #include <math.h>
 #include <sys/types.h>
+#include <vector>
+#include <algorithm>
+#include <mpi.h>
 #include "element_definitions.h"
 #include "global_defs.h"
 #include "drive_solvers.h"
+
+namespace {
+/* Solve small r x r linear system A * x = b (r <= 10) by Gaussian elimination with partial pivoting */
+bool solve_small_linear(int r, std::vector<double> A, std::vector<double> b, std::vector<double>& x) {
+    x.assign((size_t)r, 0.0);
+    for (int col = 0; col < r; col++) {
+        int piv = col;
+        double maxv = fabs(A[(size_t)col * r + col]);
+        for (int row = col + 1; row < r; row++) {
+            double v = fabs(A[(size_t)row * r + col]);
+            if (v > maxv) { maxv = v; piv = row; }
+        }
+        if (maxv <= 1e-30) return false;
+        if (piv != col) {
+            for (int j = col; j < r; j++) std::swap(A[(size_t)col * r + j], A[(size_t)piv * r + j]);
+            std::swap(b[col], b[piv]);
+        }
+        const double diag = A[(size_t)col * r + col];
+        for (int row = col + 1; row < r; row++) {
+            const double fac = A[(size_t)row * r + col] / diag;
+            A[(size_t)row * r + col] = 0.0;
+            for (int j = col + 1; j < r; j++)
+                A[(size_t)row * r + j] -= fac * A[(size_t)col * r + j];
+            b[row] -= fac * b[col];
+        }
+    }
+    for (int row = r - 1; row >= 0; row--) {
+        double rhs = b[row];
+        for (int j = row + 1; j < r; j++) rhs -= A[(size_t)row * r + j] * x[j];
+        x[row] = rhs / A[(size_t)row * r + row];
+    }
+    return true;
+}
+} // namespace
 
 /* modern c++: double global_vdot() prototype in header */
 /* modern c++: double vnorm_nonnewt() prototype in header */
@@ -103,6 +140,35 @@ void general_stokes_solver(struct All_variables *E)
 	oldU[m][i]=0.0;
     }
 
+    const int aa_m = E->viscosity.sdepv_anderson_m;
+    const double visc_omega = (E->viscosity.sdepv_visc_relax > 0.0 && E->viscosity.sdepv_visc_relax <= 1.0)
+                              ? E->viscosity.sdepv_visc_relax : 1.0;
+    const int use_visc_aa = (aa_m > 0 || visc_omega < 1.0);
+    const int levmax = E->mesh.levmax;
+    const int caps = E->sphere.caps_per_proc;
+    const int n_gint = E->lmesh.NEL[levmax] * vpoints[E->mesh.nsd];
+
+    std::vector<double> x_cur[NCS], f_cur[NCS], x_prev[NCS], f_prev[NCS];
+    std::vector<std::vector<double>> dx_hist[NCS], df_hist[NCS];
+    int aa_len = 0, aa_head = 0, aa_have_prev = 0;
+
+    if (use_visc_aa) {
+      for (m = 1; m <= caps; m++) {
+        x_cur[m].resize((size_t)(n_gint + 1), 0.0);
+        f_cur[m].resize((size_t)(n_gint + 1), 0.0);
+        x_prev[m].resize((size_t)(n_gint + 1), 0.0);
+        f_prev[m].resize((size_t)(n_gint + 1), 0.0);
+        for (i = 1; i <= n_gint; i++) {
+          double v = (double)E->EVI[levmax][m][i];
+          x_cur[m][i] = log((v > 1e-30) ? v : 1e-30);
+        }
+        if (aa_m > 0) {
+          dx_hist[m].assign((size_t)aa_m, std::vector<double>((size_t)(n_gint + 1), 0.0));
+          df_hist[m].assign((size_t)aa_m, std::vector<double>((size_t)(n_gint + 1), 0.0));
+        }
+      }
+    }
+
     Udot_mag=dUdot_mag=0.0;
 
     E->monitor.visc_iter_count++;
@@ -131,6 +197,85 @@ void general_stokes_solver(struct All_variables *E)
 	break;
       
       get_system_viscosity(E,1,E->EVI[E->mesh.levmax],E->VI[E->mesh.levmax]);
+
+      /* Optional Anderson Acceleration + log-viscosity under-relaxation on EVI */
+      if (use_visc_aa) {
+        for (m = 1; m <= caps; m++) {
+          for (i = 1; i <= n_gint; i++) {
+            double v = (double)E->EVI[levmax][m][i];
+            double gval = log((v > 1e-30) ? v : 1e-30);
+            f_cur[m][i] = gval - x_cur[m][i];
+          }
+        }
+        if (aa_m > 0 && aa_have_prev) {
+          for (m = 1; m <= caps; m++) {
+            for (i = 1; i <= n_gint; i++) {
+              dx_hist[m][aa_head][i] = x_cur[m][i] - x_prev[m][i];
+              df_hist[m][aa_head][i] = f_cur[m][i] - f_prev[m][i];
+            }
+          }
+          aa_head = (aa_head + 1) % aa_m;
+          if (aa_len < aa_m) aa_len++;
+        }
+
+        std::vector<double> gamma_aa;
+        bool solved_aa = false;
+        if (aa_m > 0 && aa_len > 0) {
+          const int r = aa_len;
+          std::vector<double> loc_buf((size_t)(r * r + r), 0.0);
+          std::vector<double> glob_buf((size_t)(r * r + r), 0.0);
+          for (m = 1; m <= caps; m++) {
+            for (int a = 0; a < r; a++) {
+              const double *dfa = df_hist[m][a].data();
+              double rhs_a = 0.0;
+              for (i = 1; i <= n_gint; i++) rhs_a += dfa[i] * f_cur[m][i];
+              loc_buf[(size_t)(r * r + a)] += rhs_a;
+              for (int b = a; b < r; b++) {
+                const double *dfb = df_hist[m][b].data();
+                double s = 0.0;
+                for (i = 1; i <= n_gint; i++) s += dfa[i] * dfb[i];
+                loc_buf[(size_t)(a * r + b)] += s;
+              }
+            }
+          }
+          MPI_Allreduce(loc_buf.data(), glob_buf.data(), r * r + r, MPI_DOUBLE, MPI_SUM, E->parallel.world);
+          std::vector<double> Gmat((size_t)(r * r), 0.0), rhs_v((size_t)r, 0.0);
+          double trace_g = 0.0;
+          for (int a = 0; a < r; a++) {
+            rhs_v[a] = glob_buf[(size_t)(r * r + a)];
+            trace_g += glob_buf[(size_t)(a * r + a)];
+            for (int b = a; b < r; b++) {
+              Gmat[(size_t)(a * r + b)] = glob_buf[(size_t)(a * r + b)];
+              Gmat[(size_t)(b * r + a)] = glob_buf[(size_t)(a * r + b)];
+            }
+          }
+          const double reg = 1e-10 * (trace_g / (double)r + 1e-30);
+          for (int a = 0; a < r; a++) Gmat[(size_t)(a * r + a)] += reg;
+          solved_aa = solve_small_linear(r, Gmat, rhs_v, gamma_aa);
+        }
+
+        const double log_min = (E->viscosity.MIN && E->viscosity.min_value > 0.0f) ? log((double)E->viscosity.min_value) : -70.0;
+        const double log_max = (E->viscosity.MAX && E->viscosity.max_value > 0.0f) ? log((double)E->viscosity.max_value) : 70.0;
+        for (m = 1; m <= caps; m++) {
+          x_prev[m] = x_cur[m];
+          f_prev[m] = f_cur[m];
+          for (i = 1; i <= n_gint; i++) {
+            double x_next = x_cur[m][i] + visc_omega * f_cur[m][i];
+            if (solved_aa) {
+              for (int a = 0; a < aa_len; a++) {
+                x_next -= gamma_aa[a] * (dx_hist[m][a][i] + visc_omega * df_hist[m][a][i]);
+              }
+            }
+            if (x_next < log_min) x_next = log_min;
+            if (x_next > log_max) x_next = log_max;
+            x_cur[m][i] = x_next;
+            E->EVI[levmax][m][i] = (float)exp(x_next);
+          }
+        }
+        visc_from_gint_to_nodes(E, E->EVI[levmax], E->VI[levmax], levmax);
+        aa_have_prev = 1;
+      }
+
       construct_stiffness_B_matrix(E);
       /* Re-assemble RHS so prescribed-velocity terms -K_fb(eta_new)*u_b match the updated stiffness */
       assemble_forces(E,0);

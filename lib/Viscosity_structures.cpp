@@ -190,10 +190,9 @@ void viscosity_system_input(struct All_variables *E)
     /* stress state dependent weakening? 1: for damage 2: for plasticity */
     input_int("p_stress_state_dependent",&(E->viscosity.p_stress_state_dependent),"0",m); 
 
-    input_float("sdepv_misfit",&(E->viscosity.sdepv_misfit),"0.001",m);	/* there should be no harm in having 
-									   this parameter read in regardless of 
-									   rheology (activated it for anisotropic viscosity)
-									*/
+    input_float("sdepv_misfit",&(E->viscosity.sdepv_misfit),"0.001",m);
+    input_int("sdepv_anderson_m",&(E->viscosity.sdepv_anderson_m),"0,0,10",m);
+    input_double("sdepv_visc_relax",&(E->viscosity.sdepv_visc_relax),"1.0,0.05,1.0",m);
 
     // moved to Composition related, for init purposes
     input_boolean("CDEPV",&(E->viscosity.CDEPV),"off",m);

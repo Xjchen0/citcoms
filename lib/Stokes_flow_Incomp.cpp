@@ -318,13 +318,82 @@ void solve_constrained_flow_iterative(struct All_variables *E)
     /* modern c++: void v_from_vector_pseudo_surf() prototype in header */
     /* modern c++: void p_to_nodes() prototype in header */
 
-    int cycles;
+    const int caps = E->sphere.caps_per_proc;
+    const int neq = E->lmesh.neq;
+    const int npno = E->lmesh.npno;
+    const int lev = E->mesh.levmax;
 
-    cycles=E->control.p_iterations;
+    /* Optional 2nd-order velocity & pressure initial-guess extrapolation
+     * (guarded by divergence check so abrupt plate reorganizations stay safe) */
+    static std::vector<double> ext_U1[NCS], ext_U2[NCS], ext_P1[NCS], ext_P2[NCS];
+    static std::vector<double> ext_Ubak[NCS], ext_Pbak[NCS], ext_div[NCS];
+    static int ext_count = 0;
+    static int ext_last_cycle = -999;
+    static double ext_t1 = 0.0, ext_t2 = 0.0;
+
+    if (E->control.stokes_extrapolate && E->monitor.visc_iter_count == 0) {
+        const double t_cur = E->monitor.elapsed_time;
+        if (ext_count >= 2 && E->monitor.solution_cycles == ext_last_cycle + 1 &&
+            t_cur > ext_t1 && ext_t1 > ext_t2 &&
+            ext_U1[1].size() == (size_t)neq && ext_P1[1].size() == (size_t)(npno + 1)) {
+            double fac = (t_cur - ext_t1) / (ext_t1 - ext_t2);
+            if (fac > 1.5) fac = 1.5;
+            if (fac > 0.0) {
+                double *div_ptr[NCS];
+                for (int m = 1; m <= caps; m++) {
+                    ext_Ubak[m].assign(E->U[m], E->U[m] + neq);
+                    ext_Pbak[m].assign(E->P[m], E->P[m] + npno + 1);
+                    div_ptr[m] = ensure_buf(ext_div[m], (size_t)(npno + 1));
+                }
+                assemble_div_u(E, E->U, div_ptr, lev);
+                mask_locked_p_residual(E, div_ptr, lev);
+                const double div_old = global_div_norm2(E, div_ptr);
+
+                for (int m = 1; m <= caps; m++) {
+                    for (int i = 0; i < neq; i++)
+                        E->U[m][i] = ext_U1[m][i] + fac * (ext_U1[m][i] - ext_U2[m][i]);
+                    for (int e = 1; e <= npno; e++)
+                        E->P[m][e] = ext_P1[m][e] + fac * (ext_P1[m][e] - ext_P2[m][e]);
+                }
+                velocities_conform_bcs(E, E->U);
+
+                assemble_div_u(E, E->U, div_ptr, lev);
+                mask_locked_p_residual(E, div_ptr, lev);
+                const double div_new = global_div_norm2(E, div_ptr);
+
+                /* If extrapolation worsens divergence significantly (e.g. BC jump), revert cleanly */
+                if (div_old > 1e-30 && div_new > 1.25 * div_old) {
+                    for (int m = 1; m <= caps; m++) {
+                        memcpy(E->U[m], ext_Ubak[m].data(), (size_t)neq * sizeof(double));
+                        memcpy(E->P[m], ext_Pbak[m].data(), (size_t)(npno + 1) * sizeof(double));
+                    }
+                }
+            }
+        }
+    }
+
+    int cycles = E->control.p_iterations;
 
     /* Solve for velocity and pressure, correct for bc's */
-
     solve_Ahat_p_fhat(E,E->U,E->P,E->F,E->control.accuracy,&cycles);
+
+    if (E->control.stokes_extrapolate && E->monitor.visc_iter_count == 0) {
+        if (E->monitor.solution_cycles != ext_last_cycle + 1) {
+            ext_count = 0;
+        }
+        for (int m = 1; m <= caps; m++) {
+            if (ext_count >= 1) {
+                ext_U2[m] = ext_U1[m];
+                ext_P2[m] = ext_P1[m];
+            }
+            ext_U1[m].assign(E->U[m], E->U[m] + neq);
+            ext_P1[m].assign(E->P[m], E->P[m] + npno + 1);
+        }
+        ext_t2 = ext_t1;
+        ext_t1 = E->monitor.elapsed_time;
+        ext_last_cycle = E->monitor.solution_cycles;
+        if (ext_count < 2) ext_count++;
+    }
 
     if(E->control.pseudo_free_surf)
         v_from_vector_pseudo_surf(E);
@@ -419,6 +488,8 @@ static void solve_Ahat_p_fhat(struct All_variables *E,
                                double **V, double **P, double **F,
                                double imp, int *steps_max)
 {
+    const int orig_steps_max = *steps_max;
+
     if(strcmp(E->control.uzawa, "coupled_fgmres") == 0) {
         solve_Ahat_p_fhat_CoupledFGMRES(E, V, P, F, imp, steps_max);
     }
@@ -446,6 +517,78 @@ static void solve_Ahat_p_fhat(struct All_variables *E,
             solve_Ahat_p_fhat_BiCG(E, V, P, F, imp, steps_max);
         else
             myerror(E, "Error: unknown Uzawa iteration\n");
+    }
+
+    /* Optional Stokes fail-safe recovery & hard divergence cutoff:
+     * Prevents severely unconverged velocities (e.g. div/v ~ 0.9) from corrupting
+     * the advection-diffusion energy equation and blowing up maxT. */
+    if (E->control.stokes_failsafe) {
+        const double max_div = (E->control.stokes_max_div > 0.0) ? E->control.stokes_max_div : 0.5;
+        const int stalled = (*steps_max >= orig_steps_max && orig_steps_max > 0 &&
+                             E->monitor.incompressibility > citcom_max(imp * 20.0, 0.25 * max_div));
+        if (stalled || E->monitor.incompressibility > max_div) {
+            const int caps = E->sphere.caps_per_proc;
+            const int neq = E->lmesh.neq;
+            const int npno = E->lmesh.npno;
+            const double div_before = E->monitor.incompressibility;
+
+            std::vector<double> bak_V[NCS], bak_P[NCS];
+            for (int m = 1; m <= caps; m++) {
+                bak_V[m].assign(V[m], V[m] + neq);
+                bak_P[m].assign(P[m], P[m] + npno + 1);
+            }
+
+            if (E->parallel.me == 0) {
+                fprintf(stderr,
+                        "Warning [stokes_failsafe]: primary solver '%s' ended at step %d with div/v=%.3e (%d/%d iters); "
+                        "running coupled_fgmres recovery pass...\n",
+                        E->control.uzawa, E->monitor.solution_cycles, div_before, *steps_max, orig_steps_max);
+                fprintf(E->fp,
+                        "Warning [stokes_failsafe]: primary solver '%s' ended at step %d with div/v=%.3e (%d/%d iters); "
+                        "running coupled_fgmres recovery pass...\n",
+                        E->control.uzawa, E->monitor.solution_cycles, div_before, *steps_max, orig_steps_max);
+            }
+
+            const int saved_inner_mg = E->control.inner_mg_cycles;
+            const int saved_lgk = E->control.lgmres_k;
+            char saved_inner_solver[32];
+            strncpy(saved_inner_solver, E->control.inner_solver, sizeof(saved_inner_solver) - 1);
+            saved_inner_solver[sizeof(saved_inner_solver) - 1] = '\0';
+
+            strcpy(E->control.inner_solver, "mg_fcg");
+            E->control.inner_mg_cycles = 2;
+            if (E->control.lgmres_k < 3) E->control.lgmres_k = 3;
+
+            int rec_steps = orig_steps_max;
+            solve_Ahat_p_fhat_CoupledFGMRES(E, V, P, F, imp, &rec_steps);
+
+            strcpy(E->control.inner_solver, saved_inner_solver);
+            E->control.inner_mg_cycles = saved_inner_mg;
+            E->control.lgmres_k = saved_lgk;
+
+            if (E->monitor.incompressibility > div_before) {
+                for (int m = 1; m <= caps; m++) {
+                    memcpy(V[m], bak_V[m].data(), (size_t)neq * sizeof(double));
+                    memcpy(P[m], bak_P[m].data(), (size_t)(npno + 1) * sizeof(double));
+                }
+                E->monitor.incompressibility = div_before;
+            }
+
+            if (E->monitor.incompressibility > max_div) {
+                if (E->parallel.me == 0) {
+                    fprintf(stderr,
+                            "FATAL [stokes_failsafe]: Stokes failed to converge at step %d (div/v=%.3e > stokes_max_div=%.3e). "
+                            "Aborting cleanly before energy step to prevent thermal blowup.\n",
+                            E->monitor.solution_cycles, E->monitor.incompressibility, max_div);
+                    fprintf(E->fp,
+                            "FATAL [stokes_failsafe]: Stokes failed to converge at step %d (div/v=%.3e > stokes_max_div=%.3e). "
+                            "Aborting cleanly before energy step to prevent thermal blowup.\n",
+                            E->monitor.solution_cycles, E->monitor.incompressibility, max_div);
+                    fflush(E->fp);
+                }
+                parallel_process_termination();
+            }
+        }
     }
 
     return;
@@ -887,6 +1030,7 @@ static void solve_Ahat_p_fhat_CG_PR(struct All_variables *E,
                 for (m = 1; m <= caps; m++)
                     for (j = 1; j <= npno; j++)
                         r1[m][j] += cu[m][j];
+            mask_locked_p_residual(E, r1, lev);
             need_restart = 1;
             converging = 0;
             count++;
@@ -919,6 +1063,7 @@ static void solve_Ahat_p_fhat_CG_PR(struct All_variables *E,
             for (m = 1; m <= caps; m++)
                 for (j = 1; j <= npno; j++)
                     z1[m][j] += cu[m][j];
+        mask_locked_p_residual(E, z1, lev);
 
         {
             double norms[5];
@@ -1172,6 +1317,7 @@ static void solve_Ahat_p_fhat_FCG(struct All_variables *E,
                 for (m = 1; m <= caps; m++)
                     for (j = 1; j <= npno; j++)
                         r1[m][j] += cu[m][j];
+            mask_locked_p_residual(E, r1, lev);
             converging = 0;
             count++;
             continue;
@@ -1215,6 +1361,7 @@ static void solve_Ahat_p_fhat_FCG(struct All_variables *E,
                 for (m = 1; m <= caps; m++)
                     for (j = 1; j <= npno; j++)
                         r1[m][j] += cu[m][j];
+            mask_locked_p_residual(E, r1, lev);
         }
 
         /* 9. Evaluate all 5 norms in 1 fused MPI_Allreduce */
@@ -1255,6 +1402,7 @@ static void solve_Ahat_p_fhat_FCG(struct All_variables *E,
                 for (m = 1; m <= caps; m++)
                     for (j = 1; j <= npno; j++)
                         r1[m][j] += cu[m][j];
+            mask_locked_p_residual(E, r1, lev);
             E->monitor.incompressibility = sqrt(global_div_norm2(E, r1) / (1e-32 + E->monitor.vdotv));
         }
 
@@ -1371,6 +1519,7 @@ static void solve_Ahat_p_fhat_MINRES(struct All_variables *E,
         for (m = 1; m <= caps; m++)
             for (j = 1; j <= npno; j++)
                 v_cur[m][j] += cu[m][j];
+    mask_locked_p_residual(E, v_cur, lev);
 
     E->monitor.vdotv = global_v_norm2(E, V);
     E->monitor.incompressibility = sqrt(global_div_norm2(E, v_cur) / (1e-32 + E->monitor.vdotv));
@@ -1503,6 +1652,7 @@ static void solve_Ahat_p_fhat_MINRES(struct All_variables *E,
             for (m = 1; m <= caps; m++)
                 for (j = 1; j <= npno; j++)
                     E->u1[m][j] += cu[m][j];
+        mask_locked_p_residual(E, E->u1, lev);
 
         {
             double norms[5];
@@ -1699,6 +1849,7 @@ static void solve_Ahat_p_fhat_FGMRES(struct All_variables *E,
                 assemble_div_rho_u(E, V, r0, lev);
             else
                 assemble_div_u(E, V, r0, lev);
+            mask_locked_p_residual(E, r0, lev);
 
             E->monitor.vdotv = global_v_norm2(E, V);
             E->monitor.incompressibility = sqrt(global_div_norm2(E, r0) / (1e-32 + E->monitor.vdotv));
@@ -2020,6 +2171,7 @@ static void solve_Ahat_p_fhat_FGMRES(struct All_variables *E,
                     assemble_div_rho_u(E, V, r0, lev);
                 else
                     assemble_div_u(E, V, r0, lev);
+                mask_locked_p_residual(E, r0, lev);
                 E->monitor.incompressibility = sqrt(global_div_norm2(E, r0) / (1e-32 + E->monitor.vdotv));
             }
 

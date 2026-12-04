@@ -80,6 +80,8 @@ struct VISC_OPT {
     /* non-Newtonian stress dependence */
     int SDEPV;
     float sdepv_misfit;
+    int sdepv_anderson_m;        /* Anderson acceleration window for nonlinear viscosity Picard loop (0=off) */
+    double sdepv_visc_relax;     /* Log-viscosity under-relaxation factor in (0, 1] (default 1.0) */
     int sdepv_normalize, sdepv_visited,sdepv_rheol,sdepv_start_from_newtonian;
   
     float *sdepv_expt,*sdepv_trns;

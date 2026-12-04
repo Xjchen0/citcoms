@@ -512,6 +512,9 @@ struct CONTROL {
     char mg_mode[32];                /* Multigrid cycle mode: "fmg" (default), "vcycle", "vcycle_sym" */
     char mg_smoother[32];            /* Smoother: "scalar_gs" (default), "block3x3_gs", "block3x3_sgs", "chebyshev" */
     char coarse_solver[32];          /* Coarsest-level solver: "gs" (default) or "cg" */
+    int stokes_failsafe;             /* Automatic coupled_fgmres recovery & abort guard on Stokes failure */
+    double stokes_max_div;           /* Hard divergence ceiling after recovery before abort (default 0.5) */
+    int stokes_extrapolate;          /* 2nd-order velocity/pressure initial-guess extrapolation (default off) */
 
     float inputdiff;
     float VBXtopval;

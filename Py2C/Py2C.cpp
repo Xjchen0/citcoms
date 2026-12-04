@@ -133,6 +133,9 @@ void Py2CConverter::initialize_parameters()
   parameters["mg_mode"] = Parameter("fmg","CitcomS.solver.vsolver");
   parameters["mg_smoother"] = Parameter("scalar_gs","CitcomS.solver.vsolver");
   parameters["coarse_solver"] = Parameter("gs","CitcomS.solver.vsolver");
+  parameters["stokes_failsafe"] = Parameter("off","CitcomS.solver.vsolver");
+  parameters["stokes_max_div"] = Parameter("0.5","CitcomS.solver.vsolver");
+  parameters["stokes_extrapolate"] = Parameter("off","CitcomS.solver.vsolver");
   parameters["compress_iter_maxstep"] = Parameter("100","CitcomS.solver.vsolver");
   parameters["mg_cycle"] = Parameter("1","CitcomS.solver.vsolver");
   parameters["down_heavy"] = Parameter("3","CitcomS.solver.vsolver");
@@ -297,6 +300,8 @@ void Py2CConverter::initialize_parameters()
   parameters["viscZ"] = Parameter("1,1,1,1", "CitcomS.solver.visc");
   parameters["SDEPV"] = Parameter("0", "CitcomS.solver.visc");
   parameters["sdepv_misfit"] = Parameter("0.001", "CitcomS.solver.visc");
+  parameters["sdepv_anderson_m"] = Parameter("0", "CitcomS.solver.visc");
+  parameters["sdepv_visc_relax"] = Parameter("1.0", "CitcomS.solver.visc");
   parameters["sdepv_expt"] = Parameter("1,1,1,1", "CitcomS.solver.visc");
   parameters["PDEPV"] = Parameter("0", "CitcomS.solver.visc");
   parameters["pdepv_a"] = Parameter("1e20,1e20,1e20,1e20", "CitcomS.solver.visc");
