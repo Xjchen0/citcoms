@@ -68,6 +68,9 @@ static void solve_Ahat_p_fhat_MINRES(struct All_variables *E,
 static void solve_Ahat_p_fhat_FGMRES(struct All_variables *E,
                                      double **V, double **P, double **F,
                                      double imp, int *steps_max);
+static void solve_Ahat_p_fhat_CoupledFGMRES(struct All_variables *E,
+                                            double **V, double **P, double **F,
+                                            double imp, int *steps_max);
 static void solve_Ahat_p_fhat_BiCG(struct All_variables *E,
                                     double **V, double **P, double **F,
                                     double imp, int *steps_max);
@@ -188,8 +191,11 @@ static void solve_Ahat_p_fhat(struct All_variables *E,
                                double **V, double **P, double **F,
                                double imp, int *steps_max)
 {
-    if(strcmp(E->control.uzawa, "fgmres") == 0 ||
-       strcmp(E->control.uzawa, "lgmres") == 0) {
+    if(strcmp(E->control.uzawa, "coupled_fgmres") == 0) {
+        solve_Ahat_p_fhat_CoupledFGMRES(E, V, P, F, imp, steps_max);
+    }
+    else if(strcmp(E->control.uzawa, "fgmres") == 0 ||
+            strcmp(E->control.uzawa, "lgmres") == 0) {
         solve_Ahat_p_fhat_FGMRES(E, V, P, F, imp, steps_max);
     }
     else if(E->control.inv_gruneisen == 0) {
@@ -1868,6 +1874,584 @@ static void solve_Ahat_p_fhat_FGMRES(struct All_variables *E,
     E->monitor.incompressibility = sqrt(global_div_norm2(E, r0) / (1e-32 + E->monitor.vdotv));
 
     if (have_best && keep_iterating(E, imp, converging) && E->monitor.incompressibility > best_div * 1.05) {
+        for (m = 1; m <= caps; m++) {
+            memcpy(V[m], V_best[m], (size_t)neq * sizeof(double));
+            memcpy(&P[m][1], &P_best[m][1], (size_t)npno * sizeof(double));
+        }
+        E->monitor.incompressibility = best_div;
+    }
+
+    *steps_max = count;
+    return;
+}
+
+
+/* =========================================================================
+ * Monolithic Block-Triangular Coupled Saddle-Point FGMRES / LGMRES
+ * (uzawa=coupled_fgmres).
+ * Solves the full coupled Stokes saddle-point system directly in (V, P):
+ *     [ K   G ] [ dV ]   [ F - K*V0 - G*P0 ]
+ *     [ D   0 ] [ dP ] = [     -D*V0       ]
+ * Right-preconditioned by the Upper Block-Triangular preconditioner:
+ *     P_BT^{-1} (v_u, v_p) = (z_u, z_p)
+ *       1) z_p = -S_tilde^{-1} v_p  (zero-mean projected)
+ *       2) z_u = K_tilde^{-1} (v_u - G * z_p)  (only 1-2 V-cycles!)
+ * Benefits:
+ * - Zero hidden momentum drift: explicitly minimizes dimensionless weighted
+ *   joint residual sqrt((||r_u||/||F||)^2 + (div/v)^2).
+ * - Requires only 1-2 V-cycles per outer step (vs 5-16 in nested Uzawa).
+ * - Unified handling of incompressible (BA/EBA) and compressible (ALA/TALA).
+ * ========================================================================= */
+static void solve_Ahat_p_fhat_CoupledFGMRES(struct All_variables *E,
+                                            double **V, double **P, double **FF,
+                                            double imp, int *steps_max)
+{
+    int m, j, count, lev, npno, neq, nno;
+    double *ru0[NCS], *rp0[NCS], *wu[NCS], *wp[NCS], *Gzp[NCS], *rhs_u[NCS];
+    double *dV_step[NCS], *dP_step[NCS], *V_best[NCS], *P_best[NCS], *V_cyc0[NCS], *P_cyc0[NCS];
+    double v_res, time0, v_norm, p_norm, dvelocity, dpressure;
+    int converging;
+
+    npno = E->lmesh.npno;
+    neq  = E->lmesh.neq;
+    nno  = E->lmesh.nno;
+    lev  = E->mesh.levmax;
+
+    const int caps = E->sphere.caps_per_proc;
+    const int m_res = (E->control.fgmres_restart >= 2) ? E->control.fgmres_restart : 40;
+    const int lg_k_max = citcom_min(citcom_max(E->control.lgmres_k, 0), citcom_max(0, m_res - 2));
+    const int compressible = (E->control.inv_gruneisen != 0);
+    const double inv_vol = 1.0 / E->mesh.volume;
+
+    static std::vector<double> ws_ru0[NCS], ws_rp0[NCS], ws_wu[NCS], ws_wp[NCS], ws_Gzp[NCS], ws_rhsu[NCS];
+    static std::vector<double> ws_dV[NCS], ws_dP[NCS], ws_Vbest[NCS], ws_Pbest[NCS], ws_Vcyc0[NCS], ws_Pcyc0[NCS];
+    static std::vector<double> ws_Vu[NCS], ws_Vp[NCS], ws_Zu[NCS], ws_Zp[NCS];
+    static std::vector<double> ws_lgZu[NCS], ws_lgZp[NCS];
+    static std::vector<double> H, cs, sn, g, y, y_prev, loc_h, glob_h;
+
+    for (m = 1; m <= caps; m++) {
+        ru0[m]     = ensure_buf(ws_ru0[m],   (size_t)(neq + 1));
+        rp0[m]     = ensure_buf(ws_rp0[m],   (size_t)(npno + 1));
+        wu[m]      = ensure_buf(ws_wu[m],    (size_t)(neq + 1));
+        wp[m]      = ensure_buf(ws_wp[m],    (size_t)(npno + 1));
+        Gzp[m]     = ensure_buf(ws_Gzp[m],   (size_t)(neq + 1));
+        rhs_u[m]   = ensure_buf(ws_rhsu[m],  (size_t)(neq + 1));
+        dV_step[m] = ensure_buf(ws_dV[m],    (size_t)(neq + 1));
+        dP_step[m] = ensure_buf(ws_dP[m],    (size_t)(npno + 1));
+        V_best[m]  = ensure_buf(ws_Vbest[m], (size_t)(neq + 1));
+        P_best[m]  = ensure_buf(ws_Pbest[m], (size_t)(npno + 1));
+        V_cyc0[m]  = ensure_buf(ws_Vcyc0[m], (size_t)(neq + 1));
+        P_cyc0[m]  = ensure_buf(ws_Pcyc0[m], (size_t)(npno + 1));
+        ensure_buf(ws_Vu[m], (size_t)(m_res + 1) * (size_t)(neq + 1));
+        ensure_buf(ws_Vp[m], (size_t)(m_res + 1) * (size_t)(npno + 1));
+        ensure_buf(ws_Zu[m], (size_t)m_res * (size_t)(neq + 1));
+        ensure_buf(ws_Zp[m], (size_t)m_res * (size_t)(npno + 1));
+        if (lg_k_max > 0) {
+            ensure_buf(ws_lgZu[m], (size_t)lg_k_max * (size_t)(neq + 1));
+            ensure_buf(ws_lgZp[m], (size_t)lg_k_max * (size_t)(npno + 1));
+        }
+    }
+
+    const int ldH = m_res + 1;
+    H.assign((size_t)ldH * (size_t)m_res, 0.0);
+    cs.assign((size_t)m_res, 0.0);
+    sn.assign((size_t)m_res, 0.0);
+    g.assign((size_t)(m_res + 1), 0.0);
+    y.assign((size_t)m_res, 0.0);
+    y_prev.assign((size_t)m_res, 0.0);
+    loc_h.resize((size_t)(m_res + 1), 0.0);
+    glob_h.resize((size_t)(m_res + 1), 0.0);
+
+    time0 = CPU_time0();
+    count = 0;
+    v_res = (E->monitor.fdotf > 1e-30) ? E->monitor.fdotf : 1.0;
+
+    /* Helper lambda: compute exact coupled residual ru = strip(FF - K*V - G*P), rp = -D*V */
+    auto compute_coupled_residual = [&](double **ru_out, double **rp_out,
+                                        double *mom_rel_out, double *div_norm2_out) {
+        assemble_grad_p(E, P, Gzp, lev);
+        assemble_del2_u(E, V, wu, lev, 1);
+        for (m = 1; m <= caps; m++) {
+            double * __restrict__ rum = ru_out[m];
+            const double * __restrict__ fm = FF[m];
+            const double * __restrict__ gm = Gzp[m];
+            const double * __restrict__ km = wu[m];
+            for (j = 0; j < neq; j++)
+                rum[j] = fm[j] - gm[j] - km[j];
+        }
+        strip_bcs_from_residual(E, ru_out, lev);
+
+        if (compressible)
+            assemble_div_rho_u(E, V, rp_out, lev);
+        else
+            assemble_div_u(E, V, rp_out, lev);
+        for (m = 1; m <= caps; m++)
+            for (j = 1; j <= npno; j++)
+                rp_out[m][j] = -rp_out[m][j];
+
+        const double ru_norm = sqrt(global_vdot(E, ru_out, ru_out, lev));
+        const double rp_div2 = global_div_norm2(E, rp_out);
+        if (mom_rel_out) *mom_rel_out = ru_norm / v_res;
+        if (div_norm2_out) *div_norm2_out = rp_div2;
+    };
+
+    /* Cold-start warm-up if V is initially zero: 1 V-cycle establishes physical ||V|| scale */
+    double v_ref2 = global_v_norm2(E, V);
+    if (v_ref2 <= 1e-24) {
+        double mom_tmp = 0.0, div_tmp = 0.0;
+        compute_coupled_residual(ru0, rp0, &mom_tmp, &div_tmp);
+        apply_mg_precond(E, dV_step, ru0, lev);
+        for (m = 1; m <= caps; m++)
+            for (j = 0; j < neq; j++)
+                V[m][j] += dV_step[m][j];
+        v_ref2 = global_v_norm2(E, V);
+    }
+    if (v_ref2 <= 1e-24) v_ref2 = 1.0;
+
+    /* Dimensionless balanced inner-product weights:
+     * W_u * ||r_u||^2 = (||r_u|| / ||F||)^2,  W_p * ||r_p||_W^2 = (||div(V)||_L2 / ||V_ref||_L2)^2 */
+    const double W_u = 1.0 / (v_res * v_res);
+    const double W_p = inv_vol / v_ref2;
+
+    double mom_rel = 1.0, div_n2 = 0.0;
+    compute_coupled_residual(ru0, rp0, &mom_rel, &div_n2);
+    E->monitor.vdotv = global_v_norm2(E, V);
+    E->monitor.pdotp = global_p_norm2(E, P);
+    E->monitor.incompressibility = sqrt(div_n2 / (1e-32 + E->monitor.vdotv));
+    E->monitor.momentum_residual = mom_rel * v_res;
+
+    v_norm = sqrt(E->monitor.vdotv);
+    p_norm = sqrt(E->monitor.pdotp);
+    dvelocity = 1.0;
+    dpressure = 1.0;
+    converging = 0;
+
+    double best_score = sqrt(mom_rel * mom_rel + E->monitor.incompressibility * E->monitor.incompressibility);
+    double best_div = E->monitor.incompressibility;
+    int have_best = 1;
+    for (m = 1; m <= caps; m++) {
+        memcpy(V_best[m], V[m], (size_t)neq * sizeof(double));
+        memcpy(&P_best[m][1], &P[m][1], (size_t)npno * sizeof(double));
+    }
+
+    if (E->control.print_convergence && E->parallel.me == 0) {
+        print_convergence_progress(E, count, time0, v_norm, p_norm,
+                                   dvelocity, dpressure, E->monitor.incompressibility);
+    }
+
+    const double mom_tol = citcom_max(imp * 2.0, 1.0e-3);
+    int lg_len = 0, lg_head = 0;
+
+    /* Helper: coupled W-norm squared of (au, ap) */
+    auto coupled_norm = [&](double **au, double **ap) -> double {
+        double loc = 0.0, glob = 0.0;
+        for (m = 1; m <= caps; m++) {
+            const double * __restrict__ aum = au[m];
+            const unsigned int * __restrict__ nm = E->NODE[lev][m];
+            const struct ID * __restrict__ idm = E->ID[lev][m];
+            double su = 0.0;
+            for (int n = 1; n <= nno; n++) {
+                if (!(nm[n] & OFFSIDE)) {
+                    const int e1 = idm[n].doff[1], e2 = idm[n].doff[2], e3 = idm[n].doff[3];
+                    su += aum[e1]*aum[e1] + aum[e2]*aum[e2] + aum[e3]*aum[e3];
+                }
+            }
+            const double * __restrict__ apm = ap[m];
+            const struct COORD * __restrict__ ecom = E->eco[m];
+            double sp = 0.0;
+            for (j = 1; j <= npno; j++)
+                sp += (apm[j] * apm[j]) / ecom[j].area;
+            loc += W_u * su + W_p * sp;
+        }
+        MPI_Allreduce(&loc, &glob, 1, MPI_DOUBLE, MPI_SUM, E->parallel.world);
+        return sqrt(glob);
+    };
+
+    /* Outer restart loop */
+    while ((count < *steps_max) && (keep_iterating(E, imp, converging) || mom_rel > mom_tol)) {
+        const int is_restart = (count > 0);
+        if (is_restart) {
+            compute_coupled_residual(ru0, rp0, &mom_rel, &div_n2);
+            E->monitor.vdotv = global_v_norm2(E, V);
+            E->monitor.incompressibility = sqrt(div_n2 / (1e-32 + E->monitor.vdotv));
+            E->monitor.momentum_residual = mom_rel * v_res;
+            const double sc = sqrt(mom_rel * mom_rel + E->monitor.incompressibility * E->monitor.incompressibility);
+            if (sc < best_score) {
+                best_score = sc;
+                best_div = E->monitor.incompressibility;
+                have_best = 1;
+                for (m = 1; m <= caps; m++) {
+                    memcpy(V_best[m], V[m], (size_t)neq * sizeof(double));
+                    memcpy(&P_best[m][1], &P[m][1], (size_t)npno * sizeof(double));
+                }
+            }
+            if (!keep_iterating(E, imp, converging) && mom_rel <= mom_tol)
+                break;
+            converging = 0;
+        }
+
+        if (lg_k_max > 0) {
+            for (m = 1; m <= caps; m++) {
+                memcpy(V_cyc0[m], V[m], (size_t)neq * sizeof(double));
+                memcpy(&P_cyc0[m][1], &P[m][1], (size_t)npno * sizeof(double));
+            }
+        }
+
+        const double beta = coupled_norm(ru0, rp0);
+        if (beta <= 1e-30) break;
+
+        const double inv_beta = 1.0 / beta;
+        for (m = 1; m <= caps; m++) {
+            double * __restrict__ vu0 = ws_Vu[m].data();
+            double * __restrict__ vp0 = ws_Vp[m].data();
+            const double * __restrict__ rum = ru0[m];
+            const double * __restrict__ rpm = rp0[m];
+            for (j = 0; j < neq; j++)    vu0[j] = rum[j] * inv_beta;
+            for (j = 1; j <= npno; j++)  vp0[j] = rpm[j] * inv_beta;
+        }
+
+        std::fill(g.begin(), g.end(), 0.0);
+        std::fill(y_prev.begin(), y_prev.end(), 0.0);
+        g[0] = beta;
+
+        const int n_aug = (lg_k_max > 0) ? lg_len : 0;
+        const int m_arnoldi = m_res - n_aug;
+        int cyc_steps = 0;
+
+        for (int k = 0; k < m_res && count < *steps_max && (keep_iterating(E, imp, converging) || mom_rel > mom_tol); k++) {
+            double *Zuk_ptrs[NCS], *Zpk_ptrs[NCS];
+            const int use_aug = (n_aug > 0 && k >= m_arnoldi);
+
+            if (use_aug) {
+                const int aug_idx = (lg_head - 1 - (k - m_arnoldi) + lg_k_max * 4) % lg_k_max;
+                for (m = 1; m <= caps; m++) {
+                    double * __restrict__ zuk = ws_Zu[m].data() + (size_t)k * (size_t)(neq + 1);
+                    double * __restrict__ zpk = ws_Zp[m].data() + (size_t)k * (size_t)(npno + 1);
+                    const double * __restrict__ lzu = ws_lgZu[m].data() + (size_t)aug_idx * (size_t)(neq + 1);
+                    const double * __restrict__ lzp = ws_lgZp[m].data() + (size_t)aug_idx * (size_t)(npno + 1);
+                    memcpy(zuk, lzu, (size_t)neq * sizeof(double));
+                    memcpy(&zpk[1], &lzp[1], (size_t)npno * sizeof(double));
+                    Zuk_ptrs[m] = zuk;
+                    Zpk_ptrs[m] = zpk;
+                }
+                assemble_grad_p(E, Zpk_ptrs, Gzp, lev);
+            } else {
+                /* Upper Block-Triangular Preconditioner P_BT^{-1} (v_u, v_p):
+                 * Step 1: z_p = -BPI * v_p, projected to zero volume-weighted mean */
+                double loc_mean = 0.0, glob_mean = 0.0;
+                for (m = 1; m <= caps; m++) {
+                    const double * __restrict__ vpk = ws_Vp[m].data() + (size_t)k * (size_t)(npno + 1);
+                    double * __restrict__ zpk = ws_Zp[m].data() + (size_t)k * (size_t)(npno + 1);
+                    const double * __restrict__ bpi = E->BPI[lev][m];
+                    const struct COORD * __restrict__ ecom = E->eco[m];
+                    double sm = 0.0;
+                    for (j = 1; j <= npno; j++) {
+                        const double zp = -bpi[j] * vpk[j];
+                        zpk[j] = zp;
+                        sm += zp * ecom[j].area;
+                    }
+                    loc_mean += sm;
+                    Zpk_ptrs[m] = zpk;
+                    Zuk_ptrs[m] = ws_Zu[m].data() + (size_t)k * (size_t)(neq + 1);
+                }
+                MPI_Allreduce(&loc_mean, &glob_mean, 1, MPI_DOUBLE, MPI_SUM, E->parallel.world);
+                const double p_mean = glob_mean * inv_vol;
+                for (m = 1; m <= caps; m++) {
+                    double * __restrict__ zpk = Zpk_ptrs[m];
+                    for (j = 1; j <= npno; j++)
+                        zpk[j] -= p_mean;
+                }
+
+                /* Step 2: rhs_u = v_u - G * z_p, then z_u = K_tilde^{-1} rhs_u */
+                assemble_grad_p(E, Zpk_ptrs, Gzp, lev);
+                for (m = 1; m <= caps; m++) {
+                    const double * __restrict__ vuk = ws_Vu[m].data() + (size_t)k * (size_t)(neq + 1);
+                    const double * __restrict__ gzpm = Gzp[m];
+                    double * __restrict__ rhsm = rhs_u[m];
+                    for (j = 0; j < neq; j++)
+                        rhsm[j] = vuk[j] - gzpm[j];
+                }
+                strip_bcs_from_residual(E, rhs_u, lev);
+
+                const int req_mg = E->control.inner_mg_cycles;
+                if (req_mg == 1 || (req_mg == 0 && E->control.inner_rel_tol <= 0.0 &&
+                                    strcmp(E->control.inner_solver, "mg") == 0)) {
+                    apply_mg_precond(E, Zuk_ptrs, rhs_u, lev);
+                    if (E->control.print_convergence && E->parallel.me == 0) {
+                        fprintf(E->fp, " *  residual (001) = coupled_vcycle\n");
+                    }
+                } else {
+                    const int saved_inner = E->control.inner_mg_cycles;
+                    const double saved_rel = E->control.inner_rel_tol;
+                    if (req_mg > 0) {
+                        E->control.inner_mg_cycles = req_mg;
+                        E->control.inner_rel_tol = (saved_rel > 0.0) ? saved_rel : 1.0e-12;
+                    } else if (saved_rel <= 0.0) {
+                        E->control.inner_mg_cycles = 2;
+                        E->control.inner_rel_tol = 1.0e-12;
+                    }
+                    const double rhs_n = sqrt(global_vdot(E, rhs_u, rhs_u, lev));
+                    const double acc_u = (E->control.inner_rel_tol > 0.0)
+                                         ? (E->control.inner_rel_tol * rhs_n)
+                                         : (0.1 * rhs_n);
+                    solve_del2_u(E, Zuk_ptrs, rhs_u, acc_u, lev);
+                    E->control.inner_mg_cycles = saved_inner;
+                    E->control.inner_rel_tol = saved_rel;
+                }
+                strip_bcs_from_residual(E, Zuk_ptrs, lev);
+            }
+
+            /* Coupled saddle-point matvec: w_u = K*z_u + G*z_p (reusing Gzp!), w_p = D*z_u */
+            assemble_del2_u(E, Zuk_ptrs, wu, lev, 1);
+            for (m = 1; m <= caps; m++) {
+                double * __restrict__ wum = wu[m];
+                const double * __restrict__ gzpm = Gzp[m];
+                for (j = 0; j < neq; j++)
+                    wum[j] += gzpm[j];
+            }
+            strip_bcs_from_residual(E, wu, lev);
+
+            if (compressible)
+                assemble_div_rho_u(E, Zuk_ptrs, wp, lev);
+            else
+                assemble_div_u(E, Zuk_ptrs, wp, lev);
+
+            /* CGS2 orthogonalization in coupled W-inner product (2 fused MPI_Allreduce) */
+            double *Hk = &H[(size_t)k * (size_t)ldH];
+            for (int i = 0; i <= k; i++) Hk[i] = 0.0;
+
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i <= k; i++) loc_h[i] = 0.0;
+                for (m = 1; m <= caps; m++) {
+                    const double * __restrict__ wum = wu[m];
+                    const double * __restrict__ wpm = wp[m];
+                    const unsigned int * __restrict__ nm = E->NODE[lev][m];
+                    const struct ID * __restrict__ idm = E->ID[lev][m];
+                    const struct COORD * __restrict__ ecom = E->eco[m];
+                    const double *vu_base = ws_Vu[m].data();
+                    const double *vp_base = ws_Vp[m].data();
+                    for (int i = 0; i <= k; i++) {
+                        const double * __restrict__ vui = vu_base + (size_t)i * (size_t)(neq + 1);
+                        const double * __restrict__ vpi = vp_base + (size_t)i * (size_t)(npno + 1);
+                        double su = 0.0, sp = 0.0;
+                        for (int n = 1; n <= nno; n++) {
+                            if (!(nm[n] & OFFSIDE)) {
+                                const int e1 = idm[n].doff[1], e2 = idm[n].doff[2], e3 = idm[n].doff[3];
+                                su += wum[e1]*vui[e1] + wum[e2]*vui[e2] + wum[e3]*vui[e3];
+                            }
+                        }
+                        for (j = 1; j <= npno; j++)
+                            sp += (wpm[j] * vpi[j]) / ecom[j].area;
+                        loc_h[i] += W_u * su + W_p * sp;
+                    }
+                }
+                MPI_Allreduce(loc_h.data(), glob_h.data(), k + 1, MPI_DOUBLE, MPI_SUM, E->parallel.world);
+                for (int i = 0; i <= k; i++) Hk[i] += glob_h[i];
+
+                for (m = 1; m <= caps; m++) {
+                    double * __restrict__ wum = wu[m];
+                    double * __restrict__ wpm = wp[m];
+                    const double *vu_base = ws_Vu[m].data();
+                    const double *vp_base = ws_Vp[m].data();
+                    for (int i = 0; i <= k; i++) {
+                        const double hij = glob_h[i];
+                        const double * __restrict__ vui = vu_base + (size_t)i * (size_t)(neq + 1);
+                        const double * __restrict__ vpi = vp_base + (size_t)i * (size_t)(npno + 1);
+                        for (j = 0; j < neq; j++)    wum[j] -= hij * vui[j];
+                        for (j = 1; j <= npno; j++)  wpm[j] -= hij * vpi[j];
+                    }
+                }
+            }
+
+            const double h_next = coupled_norm(wu, wp);
+            Hk[k + 1] = h_next;
+
+            if (h_next > 1e-32 && (k + 1) < m_res) {
+                const double inv_h = 1.0 / h_next;
+                for (m = 1; m <= caps; m++) {
+                    double * __restrict__ vun = ws_Vu[m].data() + (size_t)(k + 1) * (size_t)(neq + 1);
+                    double * __restrict__ vpn = ws_Vp[m].data() + (size_t)(k + 1) * (size_t)(npno + 1);
+                    const double * __restrict__ wum = wu[m];
+                    const double * __restrict__ wpm = wp[m];
+                    for (j = 0; j < neq; j++)    vun[j] = wum[j] * inv_h;
+                    for (j = 1; j <= npno; j++)  vpn[j] = wpm[j] * inv_h;
+                }
+            }
+
+            /* Apply previous Givens rotations */
+            for (int i = 0; i < k; i++) {
+                const double tmp = cs[i] * Hk[i] + sn[i] * Hk[i + 1];
+                Hk[i + 1] = -sn[i] * Hk[i] + cs[i] * Hk[i + 1];
+                Hk[i] = tmp;
+            }
+            const double denom = hypot(Hk[k], Hk[k + 1]);
+            if (denom > 1e-32) {
+                cs[k] = Hk[k] / denom;
+                sn[k] = Hk[k + 1] / denom;
+            } else {
+                cs[k] = 1.0;
+                sn[k] = 0.0;
+            }
+            Hk[k] = cs[k] * Hk[k] + sn[k] * Hk[k + 1];
+            Hk[k + 1] = 0.0;
+
+            const double h00 = fabs(H[0]);
+            const double diag_tol = (h00 > 1e-30) ? (1e-10 * h00) : 1e-32;
+            if (k > 0 && fabs(Hk[k]) <= diag_tol)
+                break;
+
+            const double gk_new = cs[k] * g[k];
+            g[k + 1] = -sn[k] * g[k];
+            g[k] = gk_new;
+
+            for (int i = k; i >= 0; i--) {
+                double rhs = g[i];
+                for (int col = i + 1; col <= k; col++)
+                    rhs -= H[(size_t)col * (size_t)ldH + (size_t)i] * y[col];
+                const double diag = H[(size_t)i * (size_t)ldH + (size_t)i];
+                y[i] = (fabs(diag) > diag_tol) ? (rhs / diag) : 0.0;
+            }
+
+            /* Incremental update: V += sum dy_i * Z_{u,i}, P += sum dy_i * Z_{p,i} */
+            for (m = 1; m <= caps; m++) {
+                double * __restrict__ dVm = dV_step[m];
+                double * __restrict__ dPm = dP_step[m];
+                for (j = 0; j < neq; j++)    dVm[j] = 0.0;
+                for (j = 1; j <= npno; j++)  dPm[j] = 0.0;
+
+                const double *zu_base = ws_Zu[m].data();
+                const double *zp_base = ws_Zp[m].data();
+                for (int i = 0; i <= k; i++) {
+                    const double dy = y[i] - y_prev[i];
+                    if (dy == 0.0) continue;
+                    const double * __restrict__ zui = zu_base + (size_t)i * (size_t)(neq + 1);
+                    const double * __restrict__ zpi = zp_base + (size_t)i * (size_t)(npno + 1);
+                    for (j = 0; j < neq; j++)    dVm[j] += dy * zui[j];
+                    for (j = 1; j <= npno; j++)  dPm[j] += dy * zpi[j];
+                }
+
+                double * __restrict__ Vm = V[m];
+                double * __restrict__ Pm = P[m];
+                for (j = 0; j < neq; j++)    Vm[j] += dVm[j];
+                for (j = 1; j <= npno; j++)  Pm[j] += dPm[j];
+            }
+            for (int i = 0; i <= k; i++) y_prev[i] = y[i];
+
+            /* Compute exact div(V) + all 5 physical norms in 1 fused Allreduce */
+            if (compressible)
+                assemble_div_rho_u(E, V, wp, lev);
+            else
+                assemble_div_u(E, V, wp, lev);
+            {
+                double norms[5];
+                global_stokes_norms(E, V, P, dV_step, dP_step, wp, norms);
+                E->monitor.vdotv = norms[0];
+                E->monitor.pdotp = norms[1];
+                v_norm = sqrt(norms[0]);
+                p_norm = sqrt(norms[1]);
+                dvelocity = sqrt(norms[2] / (1e-32 + norms[0]));
+                dpressure = sqrt(norms[3] / (1e-32 + norms[1]));
+                E->monitor.incompressibility = sqrt(norms[4] / (1e-32 + norms[0]));
+            }
+
+            /* Estimate momentum residual upper bound from exact joint residual |g[k+1]| */
+            const double joint_res = fabs(g[k + 1]);
+            mom_rel = joint_res;
+
+            count++;
+            cyc_steps++;
+
+            if (is_restart && k == 0) {
+                converging = 0;
+            } else {
+                if (E->control.check_pressure_convergence) {
+                    if (dvelocity < imp && dpressure < imp)
+                        converging++;
+                    else
+                        converging = 0;
+                } else {
+                    if (dvelocity < imp)
+                        converging++;
+                    else
+                        converging = 0;
+                }
+            }
+
+            /* Before exiting, verify exact momentum residual */
+            if (!keep_iterating(E, imp, converging)) {
+                compute_coupled_residual(ru0, rp0, &mom_rel, &div_n2);
+                E->monitor.incompressibility = sqrt(div_n2 / (1e-32 + E->monitor.vdotv));
+                E->monitor.momentum_residual = mom_rel * v_res;
+            }
+
+            const double cur_score = sqrt(mom_rel * mom_rel + E->monitor.incompressibility * E->monitor.incompressibility);
+            if (cur_score < best_score) {
+                best_score = cur_score;
+                best_div = E->monitor.incompressibility;
+                have_best = 1;
+                for (m = 1; m <= caps; m++) {
+                    memcpy(V_best[m], V[m], (size_t)neq * sizeof(double));
+                    memcpy(&P_best[m][1], &P[m][1], (size_t)npno * sizeof(double));
+                }
+            }
+
+            if (E->control.print_convergence && E->parallel.me == 0) {
+                print_convergence_progress(E, count, time0, v_norm, p_norm,
+                                           dvelocity, dpressure, E->monitor.incompressibility);
+            }
+
+            if (h_next <= 1e-32) break;
+        } /* end inner Arnoldi cycle */
+
+        /* Save cycle error approximation (dV_cyc, dP_cyc) for LGMRES augmentation */
+        if (lg_k_max > 0 && cyc_steps > 0) {
+            double loc_n2 = 0.0, glob_n2 = 0.0;
+            for (m = 1; m <= caps; m++) {
+                const double * __restrict__ Vm = V[m], * __restrict__ V0m = V_cyc0[m];
+                const double * __restrict__ Pm = P[m], * __restrict__ P0m = P_cyc0[m];
+                const unsigned int * __restrict__ nm = E->NODE[lev][m];
+                const struct ID * __restrict__ idm = E->ID[lev][m];
+                const struct COORD * __restrict__ ecom = E->eco[m];
+                double su = 0.0, sp = 0.0;
+                for (int n = 1; n <= nno; n++) {
+                    if (!(nm[n] & OFFSIDE)) {
+                        const int e1 = idm[n].doff[1], e2 = idm[n].doff[2], e3 = idm[n].doff[3];
+                        const double d1 = Vm[e1]-V0m[e1], d2 = Vm[e2]-V0m[e2], d3 = Vm[e3]-V0m[e3];
+                        su += d1*d1 + d2*d2 + d3*d3;
+                    }
+                }
+                for (j = 1; j <= npno; j++) {
+                    const double dp = Pm[j] - P0m[j];
+                    sp += dp * dp * ecom[j].area;
+                }
+                loc_n2 += su + sp;
+            }
+            MPI_Allreduce(&loc_n2, &glob_n2, 1, MPI_DOUBLE, MPI_SUM, E->parallel.world);
+            const double zn = sqrt(glob_n2);
+            if (zn > 1e-30) {
+                const double inv_zn = 1.0 / zn;
+                for (m = 1; m <= caps; m++) {
+                    double * __restrict__ lzu = ws_lgZu[m].data() + (size_t)lg_head * (size_t)(neq + 1);
+                    double * __restrict__ lzp = ws_lgZp[m].data() + (size_t)lg_head * (size_t)(npno + 1);
+                    const double * __restrict__ Vm = V[m], * __restrict__ V0m = V_cyc0[m];
+                    const double * __restrict__ Pm = P[m], * __restrict__ P0m = P_cyc0[m];
+                    for (j = 0; j < neq; j++)    lzu[j] = (Vm[j] - V0m[j]) * inv_zn;
+                    for (j = 1; j <= npno; j++)  lzp[j] = (Pm[j] - P0m[j]) * inv_zn;
+                }
+                lg_head = (lg_head + 1) % lg_k_max;
+                if (lg_len < lg_k_max) lg_len++;
+            }
+        }
+    } /* end outer restart loop */
+
+    /* Final true coupled verification & best-iterate safeguard */
+    compute_coupled_residual(ru0, rp0, &mom_rel, &div_n2);
+    E->monitor.vdotv = global_v_norm2(E, V);
+    E->monitor.incompressibility = sqrt(div_n2 / (1e-32 + E->monitor.vdotv));
+    E->monitor.momentum_residual = mom_rel * v_res;
+
+    const double end_score = sqrt(mom_rel * mom_rel + E->monitor.incompressibility * E->monitor.incompressibility);
+    if (have_best && (keep_iterating(E, imp, converging) || mom_rel > mom_tol) && end_score > best_score * 1.05) {
         for (m = 1; m <= caps; m++) {
             memcpy(V[m], V_best[m], (size_t)neq * sizeof(double));
             memcpy(&P[m][1], &P_best[m][1], (size_t)npno * sizeof(double));

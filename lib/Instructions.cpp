@@ -793,11 +793,14 @@ void read_initial_settings(struct All_variables *E)
       }
   }
   else if(strcmp(E->control.uzawa, "fgmres") == 0 ||
-          strcmp(E->control.uzawa, "lgmres") == 0) {
-      if (strcmp(E->control.uzawa, "lgmres") == 0 && E->control.lgmres_k <= 0) {
+          strcmp(E->control.uzawa, "lgmres") == 0 ||
+          strcmp(E->control.uzawa, "coupled_fgmres") == 0) {
+      if ((strcmp(E->control.uzawa, "lgmres") == 0 ||
+           strcmp(E->control.uzawa, "coupled_fgmres") == 0) &&
+          E->control.lgmres_k <= 0) {
           E->control.lgmres_k = 3;
       }
-      /* FGMRES/LGMRES handles both incompressible and compressible operators directly */
+      /* FGMRES/LGMRES/Coupled-FGMRES handle both incompressible and compressible operators directly */
   }
   else if(strcmp(E->control.uzawa, "bicg") == 0) {
       if(E->control.inv_gruneisen == 0 && E->parallel.me == 0) {
@@ -805,7 +808,7 @@ void read_initial_settings(struct All_variables *E)
       }
   }
   else {
-      myerror(E, "Error: unknown Uzawa iteration (must be 'cg', 'cg_pr', 'fcg', 'minres', 'fgmres', 'lgmres', or 'bicg')\n");
+      myerror(E, "Error: unknown Uzawa iteration (must be 'cg', 'cg_pr', 'fcg', 'minres', 'fgmres', 'lgmres', 'coupled_fgmres', or 'bicg')\n");
   }
 
   input_float("surfaceT",&(E->control.surface_temp),"0.1",m);
