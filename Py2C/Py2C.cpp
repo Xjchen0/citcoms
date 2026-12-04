@@ -129,6 +129,7 @@ void Py2CConverter::initialize_parameters()
   parameters["inner_mg_cycles"] = Parameter("0","CitcomS.solver.vsolver");
   parameters["inner_solver"] = Parameter("mg","CitcomS.solver.vsolver");
   parameters["p_precond"] = Parameter("bpi","CitcomS.solver.vsolver");
+  parameters["wbfbt_iters"] = Parameter("8","CitcomS.solver.vsolver");
   parameters["mg_mode"] = Parameter("fmg","CitcomS.solver.vsolver");
   parameters["mg_smoother"] = Parameter("scalar_gs","CitcomS.solver.vsolver");
   parameters["coarse_solver"] = Parameter("gs","CitcomS.solver.vsolver");
@@ -142,6 +143,7 @@ void Py2CConverter::initialize_parameters()
   parameters["piterations"] = Parameter("1000","CitcomS.solver.vsolver");
   parameters["aug_lagr"] = Parameter("1","CitcomS.solver.vsolver");
   parameters["aug_number"] = Parameter("2000","CitcomS.solver.vsolver");
+  parameters["aug_gamma"] = Parameter("0.0","CitcomS.solver.vsolver");
   parameters["remove_rigid_rotation"] = Parameter("1","CitcomS.solver.vsolver");
   parameters["remove_angular_momentum"] = Parameter("1","CitcomS.solver.vsolver");
   parameters["inner_accuracy_scale"] = Parameter("1.0","CitcomS.solver.vsolver");

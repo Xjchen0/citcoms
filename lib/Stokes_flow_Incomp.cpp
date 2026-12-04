@@ -46,6 +46,234 @@ inline double* ensure_buf(std::vector<double>& vec, size_t n) {
     }
     return vec.data();
 }
+
+inline void mask_locked_p_residual(struct All_variables *E, double **rp, int lev) {
+    if (!has_locked_p_elements(lev)) return;
+    const int caps = E->sphere.caps_per_proc;
+    for (int m = 1; m <= caps; m++) {
+        int np = 0;
+        const unsigned char *mask = get_locked_p_mask(lev, m, &np);
+        if (!mask) continue;
+        double * __restrict__ rm = rp[m];
+        for (int e = 1; e <= np; e++) {
+            if (mask[e]) rm[e] = 0.0;
+        }
+    }
+}
+
+/* Matrix-free pressure-Poisson operator L_p(q) = G^T D_w^{-1} G q for w-BFBT */
+static void apply_Lp_operator(struct All_variables *E, double **q_in, double **Lq_out, int lev) {
+    const int caps = E->sphere.caps_per_proc;
+    const int neq = E->lmesh.NEQ[lev];
+    static std::vector<double> ws_u[NCS];
+    double *u[NCS];
+    for (int m = 1; m <= caps; m++)
+        u[m] = ensure_buf(ws_u[m], (size_t)(neq + 1));
+
+    assemble_grad_p(E, q_in, u, lev);
+    for (int m = 1; m <= caps; m++) {
+        int bi_neq = 0;
+        const double * __restrict__ dwi = get_exact_BI_ptr(lev, m, &bi_neq);
+        double * __restrict__ um = u[m];
+        if (dwi && bi_neq == neq) {
+            for (int j = 0; j < neq; j++) um[j] *= dwi[j];
+        } else {
+            const double * __restrict__ bi = E->BI[lev][m];
+            for (int j = 0; j < neq; j++) um[j] *= bi[j];
+        }
+    }
+    assemble_div_u(E, u, Lq_out, lev);
+    mask_locked_p_residual(E, Lq_out, lev);
+}
+
+/* Project out constant pressure nullspace on active (unlocked) elements */
+static void project_p_zero_mean(struct All_variables *E, double **p_vec, int lev) {
+    const int caps = E->sphere.caps_per_proc;
+    const int npno = E->lmesh.NPNO[lev];
+    const int has_lock = has_locked_p_elements(lev);
+    double loc[2] = {0.0, 0.0}, glob[2] = {0.0, 0.0};
+    for (int m = 1; m <= caps; m++) {
+        int np_m = 0;
+        const unsigned char *mask = has_lock ? get_locked_p_mask(lev, m, &np_m) : nullptr;
+        const double * __restrict__ pm = p_vec[m];
+        const struct COORD * __restrict__ ecom = E->ECO[lev][m];
+        double s = 0.0, v = 0.0;
+        for (int e = 1; e <= npno; e++) {
+            if (mask && mask[e]) continue;
+            const double area = ecom[e].area;
+            s += pm[e] * area;
+            v += area;
+        }
+        loc[0] += s;
+        loc[1] += v;
+    }
+    MPI_Allreduce(loc, glob, 2, MPI_DOUBLE, MPI_SUM, E->parallel.world);
+    if (glob[1] <= 1e-32) return;
+    const double mean = glob[0] / glob[1];
+    for (int m = 1; m <= caps; m++) {
+        int np_m = 0;
+        const unsigned char *mask = has_lock ? get_locked_p_mask(lev, m, &np_m) : nullptr;
+        double * __restrict__ pm = p_vec[m];
+        for (int e = 1; e <= npno; e++) {
+            if (mask && mask[e]) pm[e] = 0.0;
+            else pm[e] -= mean;
+        }
+    }
+}
+
+/* Approximate inverse L_p^{-1} via Jacobi-preconditioned CG (E->BPI is exact diag(L_p)^{-1}) */
+static void solve_Lp_pcg(struct All_variables *E, double **b_in, double **x_out, int lev, int max_iters) {
+    const int caps = E->sphere.caps_per_proc;
+    const int npno = E->lmesh.NPNO[lev];
+    static std::vector<double> ws_r[NCS], ws_z[NCS], ws_p[NCS], ws_Ap[NCS];
+    double *r[NCS], *z[NCS], *p[NCS], *Ap[NCS];
+    for (int m = 1; m <= caps; m++) {
+        r[m]  = ensure_buf(ws_r[m],  (size_t)(npno + 1));
+        z[m]  = ensure_buf(ws_z[m],  (size_t)(npno + 1));
+        p[m]  = ensure_buf(ws_p[m],  (size_t)(npno + 1));
+        Ap[m] = ensure_buf(ws_Ap[m], (size_t)(npno + 1));
+        memcpy(&r[m][1], &b_in[m][1], (size_t)npno * sizeof(double));
+        for (int e = 1; e <= npno; e++) x_out[m][e] = 0.0;
+    }
+    mask_locked_p_residual(E, r, lev);
+
+    double rz0 = 0.0;
+    {
+        double loc = 0.0;
+        for (int m = 1; m <= caps; m++) {
+            const double * __restrict__ bpi = E->BPI[lev][m];
+            const double * __restrict__ rm = r[m];
+            double * __restrict__ zm = z[m];
+            double * __restrict__ pm = p[m];
+            for (int e = 1; e <= npno; e++) {
+                const double zv = bpi[e] * rm[e];
+                zm[e] = zv;
+                pm[e] = zv;
+                loc += rm[e] * zv;
+            }
+        }
+        MPI_Allreduce(&loc, &rz0, 1, MPI_DOUBLE, MPI_SUM, E->parallel.world);
+    }
+    if (rz0 <= 1e-32) return;
+    double rz_old = rz0;
+    const double tol_rz = 1e-6 * rz0;
+
+    for (int it = 0; it < max_iters; it++) {
+        apply_Lp_operator(E, p, Ap, lev);
+        const double pAp = global_pdot(E, p, Ap, lev);
+        if (pAp <= 1e-32) break;
+        const double alpha = rz_old / pAp;
+
+        double loc_rz = 0.0, rz_new = 0.0;
+        for (int m = 1; m <= caps; m++) {
+            double * __restrict__ xm = x_out[m];
+            double * __restrict__ rm = r[m];
+            double * __restrict__ zm = z[m];
+            const double * __restrict__ pm  = p[m];
+            const double * __restrict__ Apm = Ap[m];
+            const double * __restrict__ bpi = E->BPI[lev][m];
+            for (int e = 1; e <= npno; e++) {
+                xm[e] += alpha * pm[e];
+                rm[e] -= alpha * Apm[e];
+                const double zv = bpi[e] * rm[e];
+                zm[e] = zv;
+                loc_rz += rm[e] * zv;
+            }
+        }
+        MPI_Allreduce(&loc_rz, &rz_new, 1, MPI_DOUBLE, MPI_SUM, E->parallel.world);
+        if (rz_new <= tol_rz) break;
+        const double beta = rz_new / rz_old;
+        for (int m = 1; m <= caps; m++) {
+            double * __restrict__ pm = p[m];
+            const double * __restrict__ zm = z[m];
+            for (int e = 1; e <= npno; e++)
+                pm[e] = zm[e] + beta * pm[e];
+        }
+        rz_old = rz_new;
+    }
+    project_p_zero_mean(E, x_out, lev);
+}
+
+/* Unified pressure Schur preconditioner action: z_out = sign_val * M_p^{-1} r_in.
+ * Supports "bpi" (legacy), "visc_mass" (diagonal viscosity-scaled mass), and
+ * "wbfbt" (Weighted-BFBT: L_p^{-1} (G^T D_w^{-1} K D_w^{-1} G) L_p^{-1}). */
+static void apply_pressure_precond(struct All_variables *E,
+                                   double **r_in, double **z_out,
+                                   int lev, double sign_val, int zero_mean)
+{
+    const int caps = E->sphere.caps_per_proc;
+    const int npno = E->lmesh.NPNO[lev];
+    const int neq  = E->lmesh.NEQ[lev];
+
+    if (strcmp(E->control.p_precond, "wbfbt") == 0) {
+        const int iters = (E->control.wbfbt_iters > 0) ? E->control.wbfbt_iters : 8;
+        static std::vector<double> ws_q1[NCS], ws_r2[NCS], ws_u1[NCS], ws_u2[NCS];
+        double *q1[NCS], *r2[NCS], *u1[NCS], *u2[NCS];
+        for (int m = 1; m <= caps; m++) {
+            q1[m] = ensure_buf(ws_q1[m], (size_t)(npno + 1));
+            r2[m] = ensure_buf(ws_r2[m], (size_t)(npno + 1));
+            u1[m] = ensure_buf(ws_u1[m], (size_t)(neq + 1));
+            u2[m] = ensure_buf(ws_u2[m], (size_t)(neq + 1));
+        }
+
+        /* 1. q1 = L_p^{-1} r_in */
+        solve_Lp_pcg(E, r_in, q1, lev, iters);
+
+        /* 2. u1 = D_w^{-1} G q1 */
+        assemble_grad_p(E, q1, u1, lev);
+        for (int m = 1; m <= caps; m++) {
+            int bi_neq = 0;
+            const double * __restrict__ dwi = get_exact_BI_ptr(lev, m, &bi_neq);
+            double * __restrict__ u1m = u1[m];
+            if (dwi && bi_neq == neq) {
+                for (int j = 0; j < neq; j++) u1m[j] *= dwi[j];
+            } else {
+                const double * __restrict__ bi = E->BI[lev][m];
+                for (int j = 0; j < neq; j++) u1m[j] *= bi[j];
+            }
+        }
+
+        /* 3. u2 = D_w^{-1} K u1 */
+        assemble_del2_u(E, u1, u2, lev, 1);
+        for (int m = 1; m <= caps; m++) {
+            int bi_neq = 0;
+            const double * __restrict__ dwi = get_exact_BI_ptr(lev, m, &bi_neq);
+            double * __restrict__ u2m = u2[m];
+            if (dwi && bi_neq == neq) {
+                for (int j = 0; j < neq; j++) u2m[j] *= dwi[j];
+            } else {
+                const double * __restrict__ bi = E->BI[lev][m];
+                for (int j = 0; j < neq; j++) u2m[j] *= bi[j];
+            }
+        }
+
+        /* 4. r2 = G^T u2 */
+        assemble_div_u(E, u2, r2, lev);
+        mask_locked_p_residual(E, r2, lev);
+
+        /* 5. z_out = sign_val * L_p^{-1} r2 */
+        solve_Lp_pcg(E, r2, z_out, lev, iters);
+        if (sign_val != 1.0) {
+            for (int m = 1; m <= caps; m++)
+                for (int e = 1; e <= npno; e++)
+                    z_out[m][e] *= sign_val;
+        }
+        mask_locked_p_residual(E, z_out, lev);
+        return;
+    }
+
+    /* Fast diagonal path: bpi or visc_mass */
+    for (int m = 1; m <= caps; m++) {
+        const double * __restrict__ bpi = E->BPI[lev][m];
+        const double * __restrict__ rm  = r_in[m];
+        double * __restrict__ zm        = z_out[m];
+        for (int e = 1; e <= npno; e++)
+            zm[e] = sign_val * bpi[e] * rm[e];
+    }
+    if (zero_mean) {
+        project_p_zero_mean(E, z_out, lev);
+    }
+}
 } // namespace
 
 void myerror(struct All_variables *E, const char *message);
@@ -313,6 +541,7 @@ static void solve_Ahat_p_fhat_CG(struct All_variables *E,
             for(j=1;j<=npno;j++) {
                 r1[m][j] += cu[m][j];
             }
+    mask_locked_p_residual(E, r1, lev);
 
     E->monitor.vdotv = global_v_norm2(E, V);
     E->monitor.incompressibility = sqrt(global_div_norm2(E, r1)
@@ -337,10 +566,8 @@ static void solve_Ahat_p_fhat_CG(struct All_variables *E,
     while( (count < *steps_max) && keep_iterating(E, imp, converging) ) {
         /* require two consecutive converging iterations to quit the while-loop */
 
-        /* preconditioner BPI ~= inv(K), z1 = BPI*r1 */
-        for(m=1; m<=E->sphere.caps_per_proc; m++)
-            for(j=1; j<=npno; j++)
-                z1[m][j] = E->BPI[lev][m][j] * r1[m][j];
+        /* preconditioner M_p^{-1} (bpi / visc_mass / wbfbt) */
+        apply_pressure_precond(E, r1, z1, lev, 1.0, 0);
 
 
         /* r1dotz1 = <r1, z1> */
@@ -403,6 +630,7 @@ static void solve_Ahat_p_fhat_CG(struct All_variables *E,
                 for(j=1;j<=npno;j++) {
                     z1[m][j] += cu[m][j];
             }
+        mask_locked_p_residual(E, z1, lev);
 
         {
             double norms[5];
@@ -554,6 +782,7 @@ static void solve_Ahat_p_fhat_CG_PR(struct All_variables *E,
         for (m = 1; m <= caps; m++)
             for (j = 1; j <= npno; j++)
                 r1[m][j] += cu[m][j];
+    mask_locked_p_residual(E, r1, lev);
 
     E->monitor.vdotv = global_v_norm2(E, V);
     E->monitor.incompressibility = sqrt(global_div_norm2(E, r1) / (1e-32 + E->monitor.vdotv));
@@ -580,13 +809,7 @@ static void solve_Ahat_p_fhat_CG_PR(struct All_variables *E,
     int need_restart = 1;
 
     while ((count < *steps_max) && keep_iterating(E, imp, converging)) {
-        for (m = 1; m <= caps; m++) {
-            const double * __restrict__ bpi = E->BPI[lev][m];
-            const double * __restrict__ rm  = r1[m];
-            double * __restrict__ zm        = z1[m];
-            for (j = 1; j <= npno; j++)
-                zm[j] = bpi[j] * rm[j];
-        }
+        apply_pressure_precond(E, r1, z1, lev, 1.0, 0);
 
         if (need_restart || count == 0 || r0dotz0 <= 1e-30) {
             r1dotz1 = global_pdot(E, r1, z1, lev);
@@ -841,6 +1064,7 @@ static void solve_Ahat_p_fhat_FCG(struct All_variables *E,
         for (m = 1; m <= caps; m++)
             for (j = 1; j <= npno; j++)
                 r1[m][j] += cu[m][j];
+    mask_locked_p_residual(E, r1, lev);
 
     E->monitor.vdotv = global_v_norm2(E, V);
     E->monitor.incompressibility = sqrt(global_div_norm2(E, r1) / (1e-32 + E->monitor.vdotv));
@@ -867,14 +1091,8 @@ static void solve_Ahat_p_fhat_FCG(struct All_variables *E,
     int hist_head = 0;
 
     while ((count < *steps_max) && keep_iterating(E, imp, converging)) {
-        /* 1. Precondition residual: z1 = BPI * r1 */
-        for (m = 1; m <= caps; m++) {
-            const double * __restrict__ bpi = E->BPI[lev][m];
-            const double * __restrict__ rm  = r1[m];
-            double * __restrict__ zm        = z1[m];
-            for (j = 1; j <= npno; j++)
-                zm[j] = bpi[j] * rm[j];
-        }
+        /* 1. Precondition residual: z1 = M_p^{-1} r1 */
+        apply_pressure_precond(E, r1, z1, lev, 1.0, 0);
 
         /* 2. Truncated CGS2 (2-pass) S-orthogonalization against last hist_len search directions */
         for (m = 1; m <= caps; m++)
@@ -1177,11 +1395,9 @@ static void solve_Ahat_p_fhat_MINRES(struct All_variables *E,
 
     /* Initialize Lanczos vectors */
     for (m = 1; m <= caps; m++) {
-        const double * __restrict__ bpi = E->BPI[lev][m];
         for (j = 1; j <= npno; j++) {
             v_prev[m][j]   = 0.0;
             z_prev[m][j]   = 0.0;
-            z_cur[m][j]    = bpi[j] * v_cur[m][j];
             wp_prev2[m][j] = 0.0;
             wp_prev[m][j]  = 0.0;
             wp_cur[m][j]   = 0.0;
@@ -1190,6 +1406,8 @@ static void solve_Ahat_p_fhat_MINRES(struct All_variables *E,
         memset(wv_prev[m],  0, (size_t)neq * sizeof(double));
         memset(wv_cur[m],   0, (size_t)neq * sizeof(double));
     }
+    mask_locked_p_residual(E, v_cur, lev);
+    apply_pressure_precond(E, v_cur, z_cur, lev, 1.0, 0);
 
     double beta1 = global_pdot(E, v_cur, z_cur, lev);
     if (beta1 <= 1e-32) {
@@ -1228,24 +1446,16 @@ static void solve_Ahat_p_fhat_MINRES(struct All_variables *E,
         /* 3-term Lanczos update: v_{k+1} = v_next - (alpha_k/beta_k)*v_k - (beta_k/beta_{k-1})*v_{k-1} */
         const double c1 = alpha_k * inv_beta;
         const double c2 = (count > 0 && beta_prev > 1e-32) ? (beta_cur / beta_prev) : 0.0;
-        double loc_b2 = 0.0, glob_b2 = 0.0;
         for (m = 1; m <= caps; m++) {
-            const double * __restrict__ bpi = E->BPI[lev][m];
             double * __restrict__ vn = v_next[m];
             const double * __restrict__ vc = v_cur[m];
             const double * __restrict__ vp = v_prev[m];
-            double * __restrict__ zn = z_next[m]; /* temporarily overwrite after using? wait: keep q_k in z_cur/beta_cur! */
-            double sb = 0.0;
-            for (j = 1; j <= npno; j++) {
-                const double vval = vn[j] - c1 * vc[j] - c2 * vp[j];
-                vn[j] = vval;
-                const double zval = bpi[j] * vval;
-                zn[j] = zval;
-                sb += vval * zval;
-            }
-            loc_b2 += sb;
+            for (j = 1; j <= npno; j++)
+                vn[j] = vn[j] - c1 * vc[j] - c2 * vp[j];
         }
-        MPI_Allreduce(&loc_b2, &glob_b2, 1, MPI_DOUBLE, MPI_SUM, E->parallel.world);
+        mask_locked_p_residual(E, v_next, lev);
+        apply_pressure_precond(E, v_next, z_next, lev, 1.0, 0);
+        const double glob_b2 = global_pdot(E, v_next, z_next, lev);
         const double beta_next = (glob_b2 > 0.0) ? sqrt(glob_b2) : 0.0;
 
         /* Apply previous two Givens rotations to column k of tridiagonal T_k */
@@ -1449,6 +1659,7 @@ static void solve_Ahat_p_fhat_FGMRES(struct All_variables *E,
         assemble_div_rho_u(E, V, r0, lev);
     else
         assemble_div_u(E, V, r0, lev);
+    mask_locked_p_residual(E, r0, lev);
 
     E->monitor.vdotv = global_v_norm2(E, V);
     E->monitor.incompressibility = sqrt(global_div_norm2(E, r0) / (1e-32 + E->monitor.vdotv));
@@ -1568,15 +1779,13 @@ static void solve_Ahat_p_fhat_FGMRES(struct All_variables *E,
                 }
                 valid = 1;
             } else {
+                double *Vk_ptrs[NCS];
                 for (m = 1; m <= caps; m++) {
-                    const double * __restrict__ vk = ws_Vb[m].data() + (size_t)k * (size_t)(npno + 1);
-                    double * __restrict__ zk = ws_Zb[m].data() + (size_t)k * (size_t)(npno + 1);
-                    const double * __restrict__ bpi = E->BPI[lev][m];
-                    for (j = 1; j <= npno; j++)
-                        zk[j] = bpi[j] * vk[j];
-                    Zk_ptrs[m] = zk;
+                    Vk_ptrs[m] = ws_Vb[m].data() + (size_t)k * (size_t)(npno + 1);
+                    Zk_ptrs[m] = ws_Zb[m].data() + (size_t)k * (size_t)(npno + 1);
                     Uk_ptrs[m] = ws_Ub[m].data() + (size_t)k * (size_t)neq;
                 }
+                apply_pressure_precond(E, Vk_ptrs, Zk_ptrs, lev, 1.0, 0);
 
                 /* Safe bounded inner tolerance: never allow 1/|g[k]| to explode near
                  * convergence (prevents hidden momentum drift & jump on restart). */
@@ -1871,6 +2080,7 @@ static void solve_Ahat_p_fhat_FGMRES(struct All_variables *E,
         assemble_div_rho_u(E, V, r0, lev);
     else
         assemble_div_u(E, V, r0, lev);
+    mask_locked_p_residual(E, r0, lev);
     E->monitor.incompressibility = sqrt(global_div_norm2(E, r0) / (1e-32 + E->monitor.vdotv));
 
     if (have_best && keep_iterating(E, imp, converging) && E->monitor.incompressibility > best_div * 1.05) {
@@ -1985,6 +2195,7 @@ static void solve_Ahat_p_fhat_CoupledFGMRES(struct All_variables *E,
             assemble_div_rho_u(E, V, rp_out, lev);
         else
             assemble_div_u(E, V, rp_out, lev);
+        mask_locked_p_residual(E, rp_out, lev);
         for (m = 1; m <= caps; m++)
             for (j = 1; j <= npno; j++)
                 rp_out[m][j] = -rp_out[m][j];
@@ -2137,30 +2348,14 @@ static void solve_Ahat_p_fhat_CoupledFGMRES(struct All_variables *E,
                 assemble_grad_p(E, Zpk_ptrs, Gzp, lev);
             } else {
                 /* Upper Block-Triangular Preconditioner P_BT^{-1} (v_u, v_p):
-                 * Step 1: z_p = -BPI * v_p, projected to zero volume-weighted mean */
-                double loc_mean = 0.0, glob_mean = 0.0;
+                 * Step 1: z_p = -M_p^{-1} v_p (bpi / visc_mass / wbfbt), zero-mean projected */
+                double *Vpk_ptrs[NCS];
                 for (m = 1; m <= caps; m++) {
-                    const double * __restrict__ vpk = ws_Vp[m].data() + (size_t)k * (size_t)(npno + 1);
-                    double * __restrict__ zpk = ws_Zp[m].data() + (size_t)k * (size_t)(npno + 1);
-                    const double * __restrict__ bpi = E->BPI[lev][m];
-                    const struct COORD * __restrict__ ecom = E->eco[m];
-                    double sm = 0.0;
-                    for (j = 1; j <= npno; j++) {
-                        const double zp = -bpi[j] * vpk[j];
-                        zpk[j] = zp;
-                        sm += zp * ecom[j].area;
-                    }
-                    loc_mean += sm;
-                    Zpk_ptrs[m] = zpk;
+                    Vpk_ptrs[m] = ws_Vp[m].data() + (size_t)k * (size_t)(npno + 1);
+                    Zpk_ptrs[m] = ws_Zp[m].data() + (size_t)k * (size_t)(npno + 1);
                     Zuk_ptrs[m] = ws_Zu[m].data() + (size_t)k * (size_t)(neq + 1);
                 }
-                MPI_Allreduce(&loc_mean, &glob_mean, 1, MPI_DOUBLE, MPI_SUM, E->parallel.world);
-                const double p_mean = glob_mean * inv_vol;
-                for (m = 1; m <= caps; m++) {
-                    double * __restrict__ zpk = Zpk_ptrs[m];
-                    for (j = 1; j <= npno; j++)
-                        zpk[j] -= p_mean;
-                }
+                apply_pressure_precond(E, Vpk_ptrs, Zpk_ptrs, lev, -1.0, 1);
 
                 /* Step 2: rhs_u = v_u - G * z_p, then z_u = K_tilde^{-1} rhs_u */
                 assemble_grad_p(E, Zpk_ptrs, Gzp, lev);
@@ -2215,6 +2410,7 @@ static void solve_Ahat_p_fhat_CoupledFGMRES(struct All_variables *E,
                 assemble_div_rho_u(E, Zuk_ptrs, wp, lev);
             else
                 assemble_div_u(E, Zuk_ptrs, wp, lev);
+            mask_locked_p_residual(E, wp, lev);
 
             /* CGS2 orthogonalization in coupled W-inner product (2 fused MPI_Allreduce) */
             double *Hk = &H[(size_t)k * (size_t)ldH];
@@ -2342,6 +2538,7 @@ static void solve_Ahat_p_fhat_CoupledFGMRES(struct All_variables *E,
                 assemble_div_rho_u(E, V, wp, lev);
             else
                 assemble_div_u(E, V, wp, lev);
+            mask_locked_p_residual(E, wp, lev);
             {
                 double norms[5];
                 global_stokes_norms(E, V, P, dV_step, dP_step, wp, norms);

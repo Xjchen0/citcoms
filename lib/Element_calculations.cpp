@@ -31,9 +31,32 @@
 
 #include <math.h>
 #include <string.h>
+#include <vector>
 #include "element_definitions.h"
 #include "global_defs.h"
 #include "material_properties.h"
+
+namespace {
+std::vector<unsigned char> g_p_locked[MAX_LEVELS][NCS];
+int g_p_locked_npno[MAX_LEVELS][NCS] = {{0}};
+int g_p_has_locked[MAX_LEVELS] = {0};
+} // namespace
+
+const unsigned char *get_locked_p_mask(int level, int cap, int *npno_out)
+{
+    if (level < 0 || level >= MAX_LEVELS || cap < 1 || cap >= NCS) {
+        if (npno_out) *npno_out = 0;
+        return nullptr;
+    }
+    if (npno_out) *npno_out = g_p_locked_npno[level][cap];
+    return g_p_locked[level][cap].empty() ? nullptr : g_p_locked[level][cap].data();
+}
+
+int has_locked_p_elements(int level)
+{
+    if (level < 0 || level >= MAX_LEVELS) return 0;
+    return g_p_has_locked[level];
+}
 
 /* else, PGI would complain */
 void construct_side_c3x3matrix_el(struct All_variables *,int ,
@@ -614,9 +637,13 @@ void build_diagonal_of_Ahat(struct All_variables *E)
     double BU;
     int m,e,npno,level;
     const int use_visc_mass = (strcmp(E->control.p_precond, "visc_mass") == 0);
+    const int use_wbfbt     = (strcmp(E->control.p_precond, "wbfbt") == 0);
     const int vpts = vpoints[E->mesh.nsd];
+    const int ends = enodes[E->mesh.nsd];
+    const int dims = E->mesh.nsd;
 
- for (level=E->mesh.gridmin;level<=E->mesh.gridmax;level++)
+ for (level=E->mesh.gridmin;level<=E->mesh.gridmax;level++) {
+   int local_locked = 0;
 
    for (m=1;m<=E->sphere.caps_per_proc;m++)    {
 
@@ -626,25 +653,90 @@ void build_diagonal_of_Ahat(struct All_variables *E)
      for(e=1;e<=npno;e++)
 	E->BPI[level][m][e]=1.0;
 
+     /* Detect fully Dirichlet-locked elements (all 8 corner nodes have VBX&VBY&VBZ,
+      * e.g. interior slab cores under internal_vbcs_file=on). On such elements
+      * div(u1) == 0 identically for all pressure perturbations, so masking them
+      * prevents unbounded pressure drift and divergence stalling. */
+     g_p_locked[level][m].assign((size_t)(npno + 1), (unsigned char)0);
+     g_p_locked_npno[level][m] = npno;
+     if (E->control.internal_vbcs_file) {
+         const unsigned int all_vbc = (VBX | VBY | VBZ);
+         const unsigned int *nf = E->NODE[level][m];
+         for (e = 1; e <= npno; e++) {
+             int all_locked = 1;
+             for (int a = 1; a <= ends; a++) {
+                 const int nd = E->IEN[level][m][e].node[a];
+                 if ((nf[nd] & all_vbc) != all_vbc) {
+                     all_locked = 0;
+                     break;
+                 }
+             }
+             if (all_locked) {
+                 g_p_locked[level][m][e] = (unsigned char)1;
+                 local_locked++;
+             }
+         }
+     }
+
      if(!E->control.precondition)
-	return;
+	continue;
 
      if (use_visc_mass) {
         const double aug = (E->control.augmented_Lagr) ? E->control.augmented : 0.0;
+        const double aug_g = E->control.aug_gamma;
         for (e = 1; e <= npno; e++) {
+            if (g_p_locked[level][m][e]) {
+                E->BPI[level][m][e] = 0.0;
+                continue;
+            }
             double visc = 0.0;
             const int base = (e - 1) * vpts;
             for (int k = 1; k <= vpts; k++)
                 visc += E->EVI[level][m][base + k];
             visc /= (double)vpts;
             const double vol = E->ECO[level][m][e].area;
-            if (vol > 0.0)
-                E->BPI[level][m][e] = visc * (1.0 / vol + aug);
-            else
+            if (vol > 0.0) {
+                const double aug_eff = (aug_g > 0.0) ? (aug_g / vol) : aug;
+                E->BPI[level][m][e] = visc * (1.0 / vol + aug_eff);
+            } else {
                 E->BPI[level][m][e] = 1.0;
+            }
+        }
+     } else if (use_wbfbt && level == E->mesh.levmax) {
+        /* Exact BC-aware diagonal inverse of L_p = G^T D_w^{-1} G (zeroed on Dirichlet DOFs) */
+        int bi_neq = 0;
+        const double *exact_bi = get_exact_BI_ptr(level, m, &bi_neq);
+        for (e = 1; e <= npno; e++) {
+            if (g_p_locked[level][m][e]) {
+                E->BPI[level][m][e] = 0.0;
+                continue;
+            }
+            double diag_lp = 0.0;
+            const int *nodes = E->IEN[level][m][e].node;
+            const struct ID *idm = E->ID[level][m];
+            const struct EG *eg = &E->elt_del[level][m][e];
+            for (int a = 1; a <= ends; a++) {
+                const int p = (a - 1) * dims;
+                const int nd = nodes[a];
+                const int j1 = idm[nd].doff[1];
+                const int j2 = idm[nd].doff[2];
+                const int j3 = idm[nd].doff[3];
+                const double g1 = (double)eg->g[p][0];
+                const double g2 = (double)eg->g[p + 1][0];
+                const double g3 = (double)eg->g[p + 2][0];
+                const double b1 = exact_bi ? exact_bi[j1] : E->BI[level][m][j1];
+                const double b2 = exact_bi ? exact_bi[j2] : E->BI[level][m][j2];
+                const double b3 = exact_bi ? exact_bi[j3] : E->BI[level][m][j3];
+                diag_lp += g1 * g1 * b1 + g2 * g2 * b2 + g3 * g3 * b3;
+            }
+            E->BPI[level][m][e] = (diag_lp > 1e-30) ? (1.0 / diag_lp) : 0.0;
         }
      } else {
         for(e=1;e<=npno;e++)  {
+           if (g_p_locked[level][m][e]) {
+               E->BPI[level][m][e] = 0.0;
+               continue;
+           }
            BU=assemble_dAhatp_entry(E,e,level,m);
            if(BU != 0.0)
                E->BPI[level][m][e] = 1.0/BU;
@@ -652,7 +744,14 @@ void build_diagonal_of_Ahat(struct All_variables *E)
                E->BPI[level][m][e] = 1.0;
         }
      }
-     }
+   }
+
+   int global_locked = 0;
+   if (E->control.internal_vbcs_file) {
+       MPI_Allreduce(&local_locked, &global_locked, 1, MPI_INT, MPI_SUM, E->parallel.world);
+   }
+   g_p_has_locked[level] = (global_locked > 0) ? 1 : 0;
+ }
 
     return;
 }
@@ -1323,38 +1422,44 @@ void get_aug_k(struct All_variables *E, int el, double elt_k[24*24], int level, 
        }
      Visc = Visc/vpts;
 
+     const double vol_el = E->ECO[level][m][el].area;
+     const double aug_eff = (E->control.aug_gamma > 0.0 && vol_el > 0.0)
+                            ? (E->control.aug_gamma / vol_el)
+                            : E->control.augmented;
+     const double aug_fac = Visc * aug_eff;
+
      for(a=1;a<=ends;a++) {
        //nodea=E->IEN[level][m][el].node[a];
         for(b=1;b<=ends;b++) {
 	  //nodeb=E->IEN[level][m][el].node[b];      /* for Kab dims*dims  */
 	   i = (a-1)*n*dims+(b-1)*dims;
-	   elt_k[i  ] += Visc*E->control.augmented*
+	   elt_k[i  ] += aug_fac*
 	              E->elt_del[level][m][el].g[p[a]][0]*
 		      E->elt_del[level][m][el].g[p[b]][0];   /*for 11 */
-	   elt_k[i+1] += Visc*E->control.augmented*
+	   elt_k[i+1] += aug_fac*
 	              E->elt_del[level][m][el].g[p[a]][0]*
 		      E->elt_del[level][m][el].g[p[b]+1][0];  /* for 12 */
-	   elt_k[i+n] += Visc*E->control.augmented*
+	   elt_k[i+n] += aug_fac*
 	              E->elt_del[level][m][el].g[p[a]+1][0]*
 		      E->elt_del[level][m][el].g[p[b]][0];    /* for 21 */
-	   elt_k[i+n+1] += Visc*E->control.augmented*
+	   elt_k[i+n+1] += aug_fac*
 	              E->elt_del[level][m][el].g[p[a]+1][0]*
 		      E->elt_del[level][m][el].g[p[b]+1][0];  /* for 22 */
 
            if(3==dims) {
-	       elt_k[i+2] += Visc*E->control.augmented*
+	       elt_k[i+2] += aug_fac*
 	              E->elt_del[level][m][el].g[p[a]][0]*
 		      E->elt_del[level][m][el].g[p[b]+2][0];  /* for 13 */
-	       elt_k[i+n+2] += Visc*E->control.augmented*
+	       elt_k[i+n+2] += aug_fac*
 	              E->elt_del[level][m][el].g[p[a]+1][0]*
 		      E->elt_del[level][m][el].g[p[b]+2][0];  /* for 23 */
-	       elt_k[i+n+n] += Visc*E->control.augmented*
+	       elt_k[i+n+n] += aug_fac*
 	              E->elt_del[level][m][el].g[p[a]+2][0]*
 		      E->elt_del[level][m][el].g[p[b]][0];    /* for 31 */
-	       elt_k[i+n+n+1] += Visc*E->control.augmented*
+	       elt_k[i+n+n+1] += aug_fac*
 	              E->elt_del[level][m][el].g[p[a]+2][0]*
 		      E->elt_del[level][m][el].g[p[b]+1][0];  /* for 32 */
-	       elt_k[i+n+n+2] += Visc*E->control.augmented*
+	       elt_k[i+n+n+2] += aug_fac*
 	              E->elt_del[level][m][el].g[p[a]+2][0]*
 		      E->elt_del[level][m][el].g[p[b]+2][0];  /* for 33 */
                }

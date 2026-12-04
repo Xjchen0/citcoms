@@ -678,6 +678,10 @@ void read_initial_settings(struct All_variables *E)
 
   input_boolean("aug_lagr",&(E->control.augmented_Lagr),"off",m);
   input_double("aug_number",&(E->control.augmented),"0.0",m);
+  input_double("aug_gamma",&(E->control.aug_gamma),"0.0",m);
+  if (E->control.aug_gamma > 0.0) {
+      E->control.augmented_Lagr = 1;
+  }
 
   input_boolean("remove_rigid_rotation",&(E->control.remove_rigid_rotation),"on",m);
   input_boolean("inner_remove_rigid_rotation",&(E->control.inner_remove_rigid_rotation),"off",m);
@@ -748,6 +752,7 @@ void read_initial_settings(struct All_variables *E)
   input_int("inner_mg_cycles",&(E->control.inner_mg_cycles),"0,0,50",m);
   input_string("inner_solver",E->control.inner_solver,"mg",m);
   input_string("p_precond",E->control.p_precond,"bpi",m);
+  input_int("wbfbt_iters",&(E->control.wbfbt_iters),"8,1,100",m);
   input_string("mg_mode",E->control.mg_mode,"fmg",m);
   input_string("mg_smoother",E->control.mg_smoother,"scalar_gs",m);
   input_string("coarse_solver",E->control.coarse_solver,"gs",m);

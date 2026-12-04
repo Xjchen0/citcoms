@@ -472,6 +472,7 @@ struct CONTROL {
 
     int augmented_Lagr;
     double augmented;
+    double aug_gamma;                /* Mesh-independent dimensionless AL penalty (aug_eff = aug_gamma / V_e) */
     int NASSEMBLE;
 
     float sob_tolerance;
@@ -507,6 +508,7 @@ struct CONTROL {
     int inner_mg_cycles;             /* Fixed inner MG cycles per outer step for flexible solvers (0 = tol-driven) */
     char inner_solver[32];           /* Inner momentum solver: "mg" (default), "mg_pcg", "mg_fcg" */
     char p_precond[32];              /* Pressure preconditioner: "bpi" (default), "visc_mass", "wbfbt" */
+    int wbfbt_iters;                 /* Inner Jacobi-PCG iterations for L_p^{-1} in w-BFBT (default 8) */
     char mg_mode[32];                /* Multigrid cycle mode: "fmg" (default), "vcycle", "vcycle_sym" */
     char mg_smoother[32];            /* Smoother: "scalar_gs" (default), "block3x3_gs", "block3x3_sgs", "chebyshev" */
     char coarse_solver[32];          /* Coarsest-level solver: "gs" (default) or "cg" */

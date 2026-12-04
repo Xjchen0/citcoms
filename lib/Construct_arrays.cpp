@@ -39,6 +39,8 @@ namespace {
 std::vector<double> g_bi_block[MAX_LEVELS][NCS];
 int g_bi_block_nno[MAX_LEVELS][NCS] = {{0}};
 double g_cheb_lmax[MAX_LEVELS] = {0.0};
+std::vector<double> g_exact_BI[MAX_LEVELS][NCS];
+int g_exact_BI_neq[MAX_LEVELS][NCS] = {{0}};
 } // namespace
 
 const double *get_block3x3_BI_ptr(int level, int cap, int *nno_out)
@@ -49,6 +51,47 @@ const double *get_block3x3_BI_ptr(int level, int cap, int *nno_out)
     }
     if (nno_out) *nno_out = g_bi_block_nno[level][cap];
     return g_bi_block[level][cap].empty() ? nullptr : g_bi_block[level][cap].data();
+}
+
+const double *get_exact_BI_ptr(int level, int cap, int *neq_out)
+{
+    if (level < 0 || level >= MAX_LEVELS || cap < 1 || cap >= NCS) {
+        if (neq_out) *neq_out = 0;
+        return nullptr;
+    }
+    if (neq_out) *neq_out = g_exact_BI_neq[level][cap];
+    return g_exact_BI[level][cap].empty() ? nullptr : g_exact_BI[level][cap].data();
+}
+
+/* Save exact global 1/K_dd (zeroed on Dirichlet VBX/VBY/VBZ DOFs) before
+ * rebuild_BI_on_boundary() overwrites OFFSIDE entries for Gauss-Seidel.
+ * Used by Weighted-BFBT (p_precond=wbfbt) for exact D_w^{-1} = diag(K)^{-1}. */
+void build_exact_BI(struct All_variables *E)
+{
+    if (strcmp(E->control.p_precond, "wbfbt") != 0)
+        return;
+
+    const int level = E->mesh.levmax;
+    const int nno = E->lmesh.NNO[level];
+    const int neq = E->lmesh.NEQ[level];
+
+    for (int m = 1; m <= E->sphere.caps_per_proc; m++) {
+        g_exact_BI[level][m].assign((size_t)(neq + 1), 0.0);
+        g_exact_BI_neq[level][m] = neq;
+        double * __restrict__ dst = g_exact_BI[level][m].data();
+        const double * __restrict__ src = E->BI[level][m];
+        const unsigned int * __restrict__ nf = E->NODE[level][m];
+        const struct ID * __restrict__ idm = E->ID[level][m];
+        for (int i = 1; i <= nno; i++) {
+            const unsigned int f = nf[i];
+            const int e1 = idm[i].doff[1];
+            const int e2 = idm[i].doff[2];
+            const int e3 = idm[i].doff[3];
+            dst[e1] = (f & VBX) ? 0.0 : src[e1];
+            dst[e2] = (f & VBY) ? 0.0 : src[e2];
+            dst[e3] = (f & VBZ) ? 0.0 : src[e3];
+        }
+    }
 }
 
 double get_chebyshev_lmax(int level)
@@ -904,6 +947,7 @@ void construct_stiffness_B_matrix(struct All_variables *E)
     construct_elt_ks(E);
   }
 
+  build_exact_BI(E);
   build_diagonal_of_Ahat(E);
 
   if (E->control.NMULTIGRID || (E->control.NASSEMBLE && !E->control.CONJ_GRAD)) {
