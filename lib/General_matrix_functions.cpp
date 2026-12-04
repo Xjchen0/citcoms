@@ -76,6 +76,7 @@ static void mg_solve_coarse(struct All_variables *E, double **vel_low, double **
 {
     int cycles = E->control.v_steps_low;
     if (strcmp(E->control.coarse_solver, "cg") == 0) {
+        if (cycles < 40) cycles = 40;
         const double r0 = sqrt(global_vdot(E, rhs_low, rhs_low, levmin));
         if (r0 <= 1.0e-30) {
             const int neq = E->lmesh.NEQ[levmin];
@@ -84,11 +85,255 @@ static void mg_solve_coarse(struct All_variables *E, double **vel_low, double **
                     vel_low[m][i] = 0.0;
             return;
         }
-        const double coarse_acc = (acc * 0.01 < 1.0e-3 * r0) ? (acc * 0.01) : (1.0e-3 * r0);
+        const double rel_tol = (acc > 0.0) ? 1.0e-3 : 1.0e-2;
+        const double coarse_acc = (acc > 0.0 && acc * 0.01 < rel_tol * r0) ? (acc * 0.01) : (rel_tol * r0);
         conj_grad(E, vel_low, rhs_low, coarse_acc, &cycles, levmin);
     } else {
         mg_smooth(E, vel_low, rhs_low, AU_low, acc * 0.01, &cycles, levmin, 0, 0);
     }
+}
+
+/* ============================================================================
+ * Strictly linear V-cycle preconditioner: z_out = M_MG^{-1} r_in (does NOT
+ * modify r_in). Omits the nonlinear upward line-search scaling alpha =
+ * <Au, res>/<Au, Au> so the preconditioner is strictly linear (and symmetric
+ * when paired with block3x3_sgs or chebyshev smoothers).
+ * ============================================================================ */
+void apply_mg_precond(struct All_variables *E, double **z_out, double **r_in, int high_lev)
+{
+    (void)high_lev;
+    const int levmin = E->mesh.levmin;
+    const int levmax = E->mesh.levmax;
+    const int caps = E->sphere.caps_per_proc;
+
+    double *res[MAX_LEVELS][NCS], *AU[MAX_LEVELS][NCS];
+    double *vel[MAX_LEVELS][NCS], *del_vel[MAX_LEVELS][NCS];
+
+    static std::vector<double> ws_p_del_vel[MAX_LEVELS][NCS], ws_p_AU[MAX_LEVELS][NCS];
+    static std::vector<double> ws_p_vel[MAX_LEVELS][NCS], ws_p_res[MAX_LEVELS][NCS];
+
+    for (int i = levmin; i <= levmax; i++) {
+        const size_t sz = (size_t)(E->lmesh.NEQ[i] + 1);
+        for (int m = 1; m <= caps; m++) {
+            del_vel[i][m] = ensure_mg_buf(ws_p_del_vel[i][m], sz);
+            AU[i][m]      = ensure_mg_buf(ws_p_AU[i][m],      sz);
+            vel[i][m]     = ensure_mg_buf(ws_p_vel[i][m],     sz);
+            res[i][m]     = ensure_mg_buf(ws_p_res[i][m],     sz);
+        }
+    }
+
+    const int neq_max = E->lmesh.NEQ[levmax];
+    for (int m = 1; m <= caps; m++) {
+        memcpy(res[levmax][m], r_in[m], (size_t)neq_max * sizeof(double));
+        memset(z_out[m], 0, (size_t)neq_max * sizeof(double));
+    }
+
+    const int Vnmax = (E->control.mg_cycle > 0) ? E->control.mg_cycle : 1;
+    for (int Vn = 1; Vn <= Vnmax; Vn++) {
+        /* Downward stroke: pre-smooth (forward first) and restrict residual */
+        for (int dlev = levmax; dlev >= levmin + 1; dlev--) {
+            int cycles = (dlev == levmax) ? E->control.v_steps_high : E->control.down_heavy;
+            mg_smooth(E, vel[dlev], res[dlev], AU[dlev], 0.01, &cycles, dlev, 0, 0);
+
+            const int neq_d = E->lmesh.NEQ[dlev];
+            for (int m = 1; m <= caps; m++)
+                for (int i = 0; i < neq_d; i++)
+                    res[dlev][m][i] -= AU[dlev][m][i];
+
+            project_vector(E, dlev, res[dlev], res[dlev - 1], 1);
+            strip_bcs_from_residual(E, res[dlev - 1], dlev - 1);
+        }
+
+        /* Coarse-grid solve at levmin (strictly relative tolerance, independent of outer acc) */
+        mg_solve_coarse(E, vel[levmin], res[levmin], AU[levmin], 0.0, levmin);
+
+        /* Upward stroke: prolongate coarse correction, post-smooth (backward first), exact alpha=1 */
+        for (int ulev = levmin + 1; ulev <= levmax; ulev++) {
+            int cycles = (ulev == levmax) ? E->control.v_steps_high : E->control.up_heavy;
+            interp_vector(E, ulev - 1, vel[ulev - 1], del_vel[ulev]);
+            strip_bcs_from_residual(E, del_vel[ulev], ulev);
+            mg_smooth(E, del_vel[ulev], res[ulev], AU[ulev], 0.01, &cycles, ulev, 1, 1);
+
+            const int neq_u = E->lmesh.NEQ[ulev];
+            for (int m = 1; m <= caps; m++)
+                for (int i = 0; i < neq_u; i++)
+                    vel[ulev][m][i] += del_vel[ulev][m][i];
+
+            if (ulev == levmax && Vn < Vnmax) {
+                for (int m = 1; m <= caps; m++)
+                    for (int i = 0; i < neq_u; i++)
+                        res[ulev][m][i] -= AU[ulev][m][i];
+            }
+        }
+
+        for (int m = 1; m <= caps; m++)
+            for (int j = 0; j < neq_max; j++)
+                z_out[m][j] += vel[levmax][m][j];
+    }
+
+    strip_bcs_from_residual(E, z_out, levmax);
+}
+
+/* ============================================================================
+ * MG-Preconditioned Krylov Inner Momentum Solver (K * d0 = F):
+ *   use_fcg == 0 -> Standard PCG preconditioned by linear V-cycle (mg_pcg)
+ *   use_fcg != 0 -> Truncated Flexible CG FCG(5) preconditioned by MG (mg_fcg)
+ * Eliminates isolated bad eigenmodes from sharp viscosity contrasts that stall
+ * standalone stationary multigrid iterations.
+ * ============================================================================ */
+static double solve_del2_u_mg_krylov(struct All_variables *E, double **d0, double **F,
+                                     double target_acc, int max_cycles, int high_lev,
+                                     int use_fcg, int *cycles_out)
+{
+    const int neq = E->lmesh.NEQ[high_lev];
+    const int caps = E->sphere.caps_per_proc;
+    const int mmax = use_fcg ? 5 : 1;
+
+    static std::vector<double> ws_r[NCS], ws_z[NCS], ws_p[NCS], ws_Ap[NCS];
+    static std::vector<double> ws_hp[NCS], ws_hAp[NCS];
+    static std::vector<double> hd, loc_g, glob_g;
+
+    double *r[NCS], *z[NCS], *p[NCS], *Ap[NCS];
+    const size_t sz = (size_t)(neq + 1);
+    for (int m = 1; m <= caps; m++) {
+        r[m]  = ensure_mg_buf(ws_r[m],  sz);
+        z[m]  = ensure_mg_buf(ws_z[m],  sz);
+        p[m]  = ensure_mg_buf(ws_p[m],  sz);
+        Ap[m] = ensure_mg_buf(ws_Ap[m], sz);
+        if (use_fcg) {
+            ensure_mg_buf(ws_hp[m],  (size_t)mmax * sz);
+            ensure_mg_buf(ws_hAp[m], (size_t)mmax * sz);
+        }
+        memcpy(r[m], F[m], (size_t)neq * sizeof(double));
+        memset(d0[m], 0, (size_t)neq * sizeof(double));
+    }
+    if (use_fcg) {
+        hd.assign((size_t)mmax, 0.0);
+        loc_g.assign((size_t)mmax, 0.0);
+        glob_g.assign((size_t)mmax, 0.0);
+    }
+
+    double residual = sqrt(global_vdot(E, r, r, high_lev));
+    if (residual <= target_acc || residual <= 1.0e-30) {
+        *cycles_out = 0;
+        return residual;
+    }
+
+    int count = 0;
+    int hist_len = 0, hist_head = 0;
+    double rz_prev = 0.0;
+
+    while (residual >= target_acc && count < max_cycles) {
+        /* Apply 1 linear V-cycle preconditioner: z = M_MG^{-1} r */
+        apply_mg_precond(E, z, r, high_lev);
+
+        if (use_fcg) {
+            /* Notay's FCG(5): K-orthogonalize z against last hist_len directions */
+            if (hist_len > 0) {
+                for (int h = 0; h < hist_len; h++) loc_g[h] = 0.0;
+                for (int m = 1; m <= caps; m++) {
+                    const double * __restrict__ zm = z[m];
+                    const double *hAp_base = ws_hAp[m].data();
+                    const unsigned int * __restrict__ node_m = E->NODE[high_lev][m];
+                    const struct ID * __restrict__ id_m = E->ID[high_lev][m];
+                    const int nno = E->lmesh.NNO[high_lev];
+                    for (int h = 0; h < hist_len; h++) {
+                        const double * __restrict__ hAp = hAp_base + (size_t)h * sz;
+                        double acc = 0.0;
+                        for (int n = 1; n <= nno; n++) {
+                            if (!(node_m[n] & OFFSIDE)) {
+                                const int e1 = id_m[n].doff[1];
+                                const int e2 = id_m[n].doff[2];
+                                const int e3 = id_m[n].doff[3];
+                                acc += zm[e1] * hAp[e1] + zm[e2] * hAp[e2] + zm[e3] * hAp[e3];
+                            }
+                        }
+                        loc_g[h] += acc;
+                    }
+                }
+                MPI_Allreduce(loc_g.data(), glob_g.data(), hist_len, MPI_DOUBLE, MPI_SUM, E->parallel.world);
+
+                for (int m = 1; m <= caps; m++) {
+                    double * __restrict__ pm = p[m];
+                    memcpy(pm, z[m], (size_t)neq * sizeof(double));
+                    const double *hp_base = ws_hp[m].data();
+                    for (int h = 0; h < hist_len; h++) {
+                        const double coeff = glob_g[h] / hd[h];
+                        const double * __restrict__ hp = hp_base + (size_t)h * sz;
+                        for (int i = 0; i < neq; i++)
+                            pm[i] -= coeff * hp[i];
+                    }
+                }
+            } else {
+                for (int m = 1; m <= caps; m++)
+                    memcpy(p[m], z[m], (size_t)neq * sizeof(double));
+            }
+        } else {
+            /* Standard PCG with safe non-SPD curvature guard */
+            const double rz_cur = global_vdot(E, r, z, high_lev);
+            if (count == 0 || rz_prev <= 1.0e-30 || rz_cur <= 0.0) {
+                for (int m = 1; m <= caps; m++)
+                    memcpy(p[m], z[m], (size_t)neq * sizeof(double));
+            } else {
+                const double beta = rz_cur / rz_prev;
+                for (int m = 1; m <= caps; m++) {
+                    double * __restrict__ pm = p[m];
+                    const double * __restrict__ zm = z[m];
+                    for (int i = 0; i < neq; i++)
+                        pm[i] = zm[i] + beta * pm[i];
+                }
+            }
+            rz_prev = rz_cur;
+        }
+
+        assemble_del2_u(E, p, Ap, high_lev, 1);
+
+        double pAp = 0.0, pr = 0.0;
+        global_vdot2(E, p, Ap, r, high_lev, &pAp, &pr);
+
+        if (pAp <= 1.0e-30 || pr <= 0.0) {
+            /* Restart direction to fresh z (or unpreconditioned r if z was non-descent) */
+            if (use_fcg) {
+                hist_len = 0;
+                hist_head = 0;
+            }
+            rz_prev = 0.0;
+            for (int m = 1; m <= caps; m++)
+                memcpy(p[m], (pr <= 0.0 && count > 0) ? r[m] : z[m], (size_t)neq * sizeof(double));
+            assemble_del2_u(E, p, Ap, high_lev, 1);
+            global_vdot2(E, p, Ap, r, high_lev, &pAp, &pr);
+            if (pAp <= 1.0e-30) break;
+        }
+
+        const double alpha = pr / pAp;
+        for (int m = 1; m <= caps; m++) {
+            double * __restrict__ dm  = d0[m];
+            double * __restrict__ rm  = r[m];
+            const double * __restrict__ pm  = p[m];
+            const double * __restrict__ Apm = Ap[m];
+            for (int i = 0; i < neq; i++) {
+                dm[i] += alpha * pm[i];
+                rm[i] -= alpha * Apm[i];
+            }
+        }
+
+        if (use_fcg) {
+            for (int m = 1; m <= caps; m++) {
+                memcpy(ws_hp[m].data()  + (size_t)hist_head * sz, p[m],  (size_t)neq * sizeof(double));
+                memcpy(ws_hAp[m].data() + (size_t)hist_head * sz, Ap[m], (size_t)neq * sizeof(double));
+            }
+            hd[hist_head] = pAp;
+            hist_head = (hist_head + 1) % mmax;
+            if (hist_len < mmax) hist_len++;
+        }
+
+        residual = sqrt(global_vdot(E, r, r, high_lev));
+        count++;
+    }
+
+    strip_bcs_from_residual(E, d0, high_lev);
+    *cycles_out = count;
+    return residual;
 }
 
 #ifdef _UNICOS
@@ -158,30 +403,37 @@ int solve_del2_u(struct All_variables *E, double **d0, double **F, double acc, i
     valid = (residual < target_acc)? 1:0;
   } else  {
     
-    /* solve using multigrid  */
+    /* solve using multigrid (standalone or MG-preconditioned Krylov) */
     const int max_cycles = (E->control.inner_mg_cycles > 0)
                            ? E->control.inner_mg_cycles
                            : E->control.max_mg_cycles;
 
-    counts =0;
-    if(E->parallel.me==0){	/* output */
-      snprintf(message,200,"resi = %.6e for iter %d acc %.6e",residual,counts,target_acc);
-      record(E,message);
-      report(E,message);
-    }
-
-    do {
-      residual=multi_grid(E,d0,F,target_acc,high_lev);
-      valid = (residual < target_acc || E->control.inner_mg_cycles > 0)?1:0;
-      counts ++;
-      if(E->parallel.me==0){	/* output  */
-	snprintf(message,200,"resi = %.6e for iter %d acc %.6e",residual,counts,target_acc);
-	record(E,message);
-	report(E,message);
+    if (strcmp(E->control.inner_solver, "mg_pcg") == 0 ||
+        strcmp(E->control.inner_solver, "mg_fcg") == 0) {
+      const int use_fcg = (strcmp(E->control.inner_solver, "mg_fcg") == 0);
+      residual = solve_del2_u_mg_krylov(E, d0, F, target_acc, max_cycles, high_lev, use_fcg, &cycles);
+      valid = (residual < target_acc || E->control.inner_mg_cycles > 0) ? 1 : 0;
+    } else {
+      counts =0;
+      if(E->parallel.me==0){	/* output */
+        snprintf(message,200,"resi = %.6e for iter %d acc %.6e",residual,counts,target_acc);
+        record(E,message);
+        report(E,message);
       }
-    }  while ((residual >= target_acc) && counts < max_cycles);
 
-    cycles = counts;
+      do {
+        residual=multi_grid(E,d0,F,target_acc,high_lev);
+        valid = (residual < target_acc || E->control.inner_mg_cycles > 0)?1:0;
+        counts ++;
+        if(E->parallel.me==0){	/* output  */
+          snprintf(message,200,"resi = %.6e for iter %d acc %.6e",residual,counts,target_acc);
+          record(E,message);
+          report(E,message);
+        }
+      }  while ((residual >= target_acc) && counts < max_cycles);
+
+      cycles = counts;
+    }
   }
 
 
@@ -260,7 +512,9 @@ double multi_grid(struct All_variables *E, double **d1, double **F, double acc, 
 
     Vnmax = E->control.mg_cycle;
 
-    if (strcmp(E->control.mg_mode, "vcycle") == 0) {
+    if (strcmp(E->control.mg_mode, "vcycle") == 0 ||
+        strcmp(E->control.mg_mode, "vcycle_sym") == 0) {
+        const int use_linear_alpha = (strcmp(E->control.mg_mode, "vcycle_sym") == 0);
         /* Standard V-cycle: single fine-to-coarse-to-fine traversal without FMG warm-up.
          * Cuts coarse-grid MPI latency by ~4x and saves fine-grid MatVecs when used as a
          * preconditioner inside FGMRES / FCG. */
@@ -293,9 +547,13 @@ double multi_grid(struct All_variables *E, double **d1, double **F, double acc, 
                 strip_bcs_from_residual(E, del_vel[ulev], ulev);
                 mg_smooth(E, del_vel[ulev], res[ulev], AU[ulev], 0.01, &cycles, ulev, 1, 1);
 
-                double AudotRes = 0.0;
-                global_vdot2(E, AU[ulev], AU[ulev], res[ulev], ulev, &AudotAu, &AudotRes);
-                alpha = (AudotAu != 0.0) ? (AudotRes / AudotAu) : 0.0;
+                if (use_linear_alpha) {
+                    alpha = 1.0;
+                } else {
+                    double AudotRes = 0.0;
+                    global_vdot2(E, AU[ulev], AU[ulev], res[ulev], ulev, &AudotAu, &AudotRes);
+                    alpha = (AudotAu != 0.0) ? (AudotRes / AudotAu) : 0.0;
+                }
 
                 for (m = 1; m <= E->sphere.caps_per_proc; m++)
                     for (i = 0; i < E->lmesh.NEQ[ulev]; i++)

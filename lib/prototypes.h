@@ -176,6 +176,7 @@ void full_construct_boundary(struct All_variables *);
 /* General_matrix_functions.c */
 int solve_del2_u(struct All_variables *, double **, double **, double, int);
 double multi_grid(struct All_variables *, double **, double **, double, int);
+void apply_mg_precond(struct All_variables *, double **, double **, int);
 double conj_grad(struct All_variables *, double **, double **, double, int *, int);
 void element_gauss_seidel(struct All_variables *, double **, double **, double **, double, int *, int, int);
 void gauss_seidel(struct All_variables *, double **, double **, double **, double, int *, int, int);
@@ -502,6 +503,7 @@ void project_viscosity(struct All_variables *);
 void inject_scalar_e(struct All_variables *, int, float **, float **);
 void project_scalar_e(struct All_variables *, int, float **, float **);
 void project_scalar_e_geom(struct All_variables *, int, float **, float **);
+void project_scalar_e_harm(struct All_variables *, int, float **, float **);
 void project_scalar(struct All_variables *, int, float **, float **);
 void project_vector(struct All_variables *, int, double **, double **, int);
 void from_xyz_to_rtf(struct All_variables *, int, double **, double **);

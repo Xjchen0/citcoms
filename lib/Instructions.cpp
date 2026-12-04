@@ -743,8 +743,10 @@ void read_initial_settings(struct All_variables *E)
   input_double("inner_rel_tol",&(E->control.inner_rel_tol),"0.0,0.0,1.0",m);
   input_int("fcg_mmax",&(E->control.fcg_mmax),"10,1,100",m);
   input_int("fgmres_restart",&(E->control.fgmres_restart),"30,2,200",m);
+  input_int("lgmres_k",&(E->control.lgmres_k),"0,0,20",m);
   input_int("residual_refresh_every",&(E->control.residual_refresh_every),"0,0,10000",m);
   input_int("inner_mg_cycles",&(E->control.inner_mg_cycles),"0,0,50",m);
+  input_string("inner_solver",E->control.inner_solver,"mg",m);
   input_string("p_precond",E->control.p_precond,"bpi",m);
   input_string("mg_mode",E->control.mg_mode,"fmg",m);
   input_string("mg_smoother",E->control.mg_smoother,"scalar_gs",m);
@@ -777,17 +779,25 @@ void read_initial_settings(struct All_variables *E)
   else
       E->control.inv_gruneisen = 0;
 
-  /* Outer Stokes Uzawa solver: "cg" (default, legacy), "fcg" (Flexible CG),
-   * "fgmres" (Flexible GMRES, supports both incompressible & compressible),
+  /* Outer Stokes Uzawa solver: "cg" (default, legacy), "cg_pr" (Polak-Ribiere+ CG),
+   * "fcg" (Flexible CG), "minres" (Preconditioned MINRES),
+   * "fgmres" / "lgmres" (Flexible / Augmented-Restart GMRES, incompressible & compressible),
    * or "bicg" (compressible BiCGStab) */
   input_string("uzawa",E->control.uzawa,"cg",m);
-  if(strcmp(E->control.uzawa, "cg") == 0 || strcmp(E->control.uzawa, "fcg") == 0) {
+  if(strcmp(E->control.uzawa, "cg") == 0 ||
+     strcmp(E->control.uzawa, "cg_pr") == 0 ||
+     strcmp(E->control.uzawa, "fcg") == 0 ||
+     strcmp(E->control.uzawa, "minres") == 0) {
       if(E->control.inv_gruneisen != 0) {
           input_int("compress_iter_maxstep",&(E->control.compress_iter_maxstep),"100",m);
       }
   }
-  else if(strcmp(E->control.uzawa, "fgmres") == 0) {
-      /* FGMRES handles both incompressible and compressible operators directly */
+  else if(strcmp(E->control.uzawa, "fgmres") == 0 ||
+          strcmp(E->control.uzawa, "lgmres") == 0) {
+      if (strcmp(E->control.uzawa, "lgmres") == 0 && E->control.lgmres_k <= 0) {
+          E->control.lgmres_k = 3;
+      }
+      /* FGMRES/LGMRES handles both incompressible and compressible operators directly */
   }
   else if(strcmp(E->control.uzawa, "bicg") == 0) {
       if(E->control.inv_gruneisen == 0 && E->parallel.me == 0) {
@@ -795,7 +805,7 @@ void read_initial_settings(struct All_variables *E)
       }
   }
   else {
-      myerror(E, "Error: unknown Uzawa iteration (must be 'cg', 'fcg', 'fgmres', or 'bicg')\n");
+      myerror(E, "Error: unknown Uzawa iteration (must be 'cg', 'cg_pr', 'fcg', 'minres', 'fgmres', 'lgmres', or 'bicg')\n");
   }
 
   input_float("surfaceT",&(E->control.surface_temp),"0.1",m);

@@ -498,16 +498,18 @@ struct CONTROL {
   int self_gravitation;		/* self gravitation */
   int use_cbf_topo;		/* use consistent dynamic topo method? */
 
-    char uzawa[20];
+    char uzawa[32];
     double inner_rel_tol;            /* Relative inner velocity tolerance (0.0 = legacy absolute-only) */
     int fcg_mmax;                    /* Truncation window for Flexible CG (uzawa=fcg) */
-    int fgmres_restart;              /* Krylov restart dimension for FGMRES (uzawa=fgmres) */
+    int fgmres_restart;              /* Krylov restart dimension for FGMRES/LGMRES */
+    int lgmres_k;                    /* Error-approximation vectors retained across restarts (LGMRES) */
     int residual_refresh_every;      /* Periodic true divergence refresh interval (0 = off) */
     int inner_mg_cycles;             /* Fixed inner MG cycles per outer step for flexible solvers (0 = tol-driven) */
-    char p_precond[20];              /* Pressure preconditioner: "bpi" (default) or "visc_mass" */
-    char mg_mode[20];                /* Multigrid cycle mode: "fmg" (default, legacy) or "vcycle" */
-    char mg_smoother[20];            /* Smoother: "scalar_gs" (default), "block3x3_gs", "block3x3_sgs", "chebyshev" */
-    char coarse_solver[20];          /* Coarsest-level solver: "gs" (default) or "cg" */
+    char inner_solver[32];           /* Inner momentum solver: "mg" (default), "mg_pcg", "mg_fcg" */
+    char p_precond[32];              /* Pressure preconditioner: "bpi" (default), "visc_mass", "wbfbt" */
+    char mg_mode[32];                /* Multigrid cycle mode: "fmg" (default), "vcycle", "vcycle_sym" */
+    char mg_smoother[32];            /* Smoother: "scalar_gs" (default), "block3x3_gs", "block3x3_sgs", "chebyshev" */
+    char coarse_solver[32];          /* Coarsest-level solver: "gs" (default) or "cg" */
 
     float inputdiff;
     float VBXtopval;

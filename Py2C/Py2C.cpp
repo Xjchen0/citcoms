@@ -124,8 +124,10 @@ void Py2CConverter::initialize_parameters()
   parameters["inner_rel_tol"] = Parameter("0.0","CitcomS.solver.vsolver");
   parameters["fcg_mmax"] = Parameter("10","CitcomS.solver.vsolver");
   parameters["fgmres_restart"] = Parameter("30","CitcomS.solver.vsolver");
+  parameters["lgmres_k"] = Parameter("0","CitcomS.solver.vsolver");
   parameters["residual_refresh_every"] = Parameter("0","CitcomS.solver.vsolver");
   parameters["inner_mg_cycles"] = Parameter("0","CitcomS.solver.vsolver");
+  parameters["inner_solver"] = Parameter("mg","CitcomS.solver.vsolver");
   parameters["p_precond"] = Parameter("bpi","CitcomS.solver.vsolver");
   parameters["mg_mode"] = Parameter("fmg","CitcomS.solver.vsolver");
   parameters["mg_smoother"] = Parameter("scalar_gs","CitcomS.solver.vsolver");
