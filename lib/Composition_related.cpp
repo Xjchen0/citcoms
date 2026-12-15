@@ -47,6 +47,15 @@ void composition_input(struct All_variables *E)
     int m = E->parallel.me;
     input_boolean("CDEPV",&(E->viscosity.CDEPV),"off",m);
     E->composition.icompositional_rheology = E->viscosity.CDEPV;
+    {
+        char mm_buf[64], eos_buf[64];
+        input_string("material_model", mm_buf, "legacy", m);
+        input_string("eos_model", eos_buf, "legacy", m);
+        if ((strcmp(mm_buf, "legacy") != 0 || strcmp(eos_buf, "legacy") != 0) &&
+            E->control.tracer && E->trace.nflavors > 1) {
+            E->composition.icompositional_rheology = 1;
+        }
+    }
 
     input_boolean("chemical_buoyancy",
 		  &(E->composition.ichemical_buoyancy),

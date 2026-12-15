@@ -148,10 +148,13 @@ void setup_parser(struct All_variables *E, const char *filename)
       } else {
         while(*pl!='#' && *pl!='\0' && *pl!='\n' && *pl!='\r') {
           if (*pl==' ' || *pl=='\t') {
-            /* Allow optional spaces immediately after a comma in unquoted lists (e.g. a, b, c) */
-            if (pv > value && *(pv - 1) == ',') {
-              while (*pl==' ' || *pl=='\t') pl++;
-              if (*pl=='#' || *pl=='\0' || *pl=='\n' || *pl=='\r') break;
+            /* Allow optional spaces around ',' and '|' in unquoted lists (e.g. a, b | c) */
+            const char *look = pl;
+            while (*look==' ' || *look=='\t') look++;
+            if (*look=='#' || *look=='\0' || *look=='\n' || *look=='\r') break;
+            if ((pv > value && (*(pv - 1) == ',' || *(pv - 1) == '|')) ||
+                *look == ',' || *look == '|') {
+              pl = (char *)look;
               continue;
             }
             break;

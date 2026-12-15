@@ -34,6 +34,7 @@
 #include <sys/types.h>
 #include "element_definitions.h"
 #include "global_defs.h"
+#include "material_models.h"
 #include "parsing.h"
 
 
@@ -233,10 +234,9 @@ void viscosity_system_input(struct All_variables *E)
     if (E->viscosity.MIN)
         input_float("visc_min",&(E->viscosity.min_value),"1e20",m);
 
+    /* ASPECT-compatible material models (Steinberger, Visco-Plastic, Perple_X EOS) */
+    material_model_input(E);
 
-
-    
-    
     return;
 }
 
@@ -341,19 +341,25 @@ void get_system_viscosity(struct All_variables *E, int propogate, float **evisc,
 #endif
 
 
-    if(E->viscosity.TDEPV)
-        visc_from_T(E,evisc,propogate);
-    else
-        visc_from_mat(E,evisc);
+    if (material_model_is_active(E)) {
+        /* ASPECT-compatible material model (Steinberger / Visco-Plastic):
+         * bypass legacy visc0/TDEPV/CDEPV/SDEPV/PDEPV pipeline completely */
+        material_model_compute_viscosity(E, evisc);
+    } else {
+        if(E->viscosity.TDEPV)
+            visc_from_T(E,evisc,propogate);
+        else
+            visc_from_mat(E,evisc);
 
-    if(E->viscosity.CDEPV)	/* compositional prefactor */
-      visc_from_C(E,evisc);
+        if(E->viscosity.CDEPV)	/* compositional prefactor */
+          visc_from_C(E,evisc);
 
-    if(E->viscosity.SDEPV)
-      visc_from_S(E,evisc,propogate);
+        if(E->viscosity.SDEPV)
+          visc_from_S(E,evisc,propogate);
 
-    if(E->viscosity.PDEPV)	/* "plasticity" */
-      visc_from_P(E,evisc);
+        if(E->viscosity.PDEPV)	/* "plasticity" */
+          visc_from_P(E,evisc);
+    }
 
 
     /* i think this should me placed differently i.e.  before the

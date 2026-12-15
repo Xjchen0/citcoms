@@ -32,6 +32,7 @@
 #include <mpi.h>
 #include "element_definitions.h"
 #include "global_defs.h"
+#include "material_models.h"
 #include "drive_solvers.h"
 
 namespace {
@@ -192,7 +193,8 @@ void general_stokes_solver(struct All_variables *E)
 		dUdot_mag,Udot_mag,E->monitor.visc_iter_count);
 	fflush(E->fp);
       }
-      if ((E->monitor.visc_iter_count > 50) || 
+      const int max_visc_iters = (E->viscosity.sdepv_iter_max > 0) ? E->viscosity.sdepv_iter_max : 50;
+      if ((E->monitor.visc_iter_count > max_visc_iters) || 
 	  (dUdot_mag < E->viscosity.sdepv_misfit))
 	break;
       
@@ -339,11 +341,11 @@ int need_to_iterate(struct All_variables *E){
 					       first  */
       return 1;
     else
-      return (E->viscosity.SDEPV || E->viscosity.PDEPV || E->viscosity.adjust_N0)?(1):(0);
+      return (E->viscosity.SDEPV || E->viscosity.PDEPV || E->viscosity.adjust_N0 || material_model_is_nonlinear(E))?(1):(0);
   }else{
 #endif
   /* regular operation */
-  return ((E->viscosity.SDEPV || E->viscosity.PDEPV || E->viscosity.adjust_N0)?(1):(0));
+  return ((E->viscosity.SDEPV || E->viscosity.PDEPV || E->viscosity.adjust_N0 || material_model_is_nonlinear(E))?(1):(0));
 #ifdef CITCOM_ALLOW_ANISOTROPIC_VISC
   }
 #endif
@@ -380,7 +382,7 @@ void general_stokes_solver_pseudo_surf(struct All_variables *E)
 	  assemble_forces(E,0);
 	  solve_constrained_flow_iterative(E);
 
-	  if (E->viscosity.SDEPV || E->viscosity.PDEPV) {
+	  if (E->viscosity.SDEPV || E->viscosity.PDEPV || material_model_is_nonlinear(E)) {
 
 		  for (m=1;m<=E->sphere.caps_per_proc;m++)  {
 			  delta_U[m] = (double *)malloc(neq*sizeof(double));
@@ -411,7 +413,8 @@ void general_stokes_solver_pseudo_surf(struct All_variables *E)
 				  fflush(E->fp);
 			  }
 
-			  if (count>50 || dUdot_mag<E->viscosity.sdepv_misfit)
+			  const int max_visc_iters = (E->viscosity.sdepv_iter_max > 0) ? E->viscosity.sdepv_iter_max : 50;
+			  if (count>max_visc_iters || dUdot_mag<E->viscosity.sdepv_misfit)
 				  break;
 
 			  get_system_viscosity(E,1,E->EVI[E->mesh.levmax],E->VI[E->mesh.levmax]);

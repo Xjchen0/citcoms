@@ -32,6 +32,7 @@
 
 #include "element_definitions.h"
 #include "global_defs.h"
+#include "material_models.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -158,46 +159,48 @@ void get_buoyancy(struct All_variables *E, double **buoy)
     /* Rayleigh number (can be negative for time reversal) */
     temp = E->control.Atemp;
 
-    /* thermal buoyancy (with optional EarthByte remove_buoyancy_above_znode cutoff) */
-    for(m=1;m<=E->sphere.caps_per_proc;m++)
-      for(i=1;i<=E->lmesh.nno;i++) {
-	nz = ((i-1) % E->lmesh.noz) + 1;
-	int gz = E->lmesh.nzs + nz - 1;
-        /* We don't need to substract adiabatic T profile from T here,
-         * since the horizontal average of buoy will be removed.
-         */
-	if (gz <= E->control.remove_buoyancy_above_znode) {
-          buoy[m][i] =  temp * E->refstate.rho[nz]
-	    * E->refstate.thermal_expansivity[nz] * E->T[m][i];
-	} else {
-          buoy[m][i] = 0.0;
-	}
+    if (!material_model_compute_buoyancy_perplex(E, buoy)) {
+      /* thermal buoyancy (with optional EarthByte remove_buoyancy_above_znode cutoff) */
+      for(m=1;m<=E->sphere.caps_per_proc;m++)
+        for(i=1;i<=E->lmesh.nno;i++) {
+  	nz = ((i-1) % E->lmesh.noz) + 1;
+  	int gz = E->lmesh.nzs + nz - 1;
+          /* We don't need to substract adiabatic T profile from T here,
+           * since the horizontal average of buoy will be removed.
+           */
+  	if (gz <= E->control.remove_buoyancy_above_znode) {
+            buoy[m][i] =  temp * E->refstate.rho[nz]
+  	    * E->refstate.thermal_expansivity[nz] * E->T[m][i];
+  	} else {
+            buoy[m][i] = 0.0;
+  	}
+        }
+      
+      /* chemical buoyancy */
+      if(E->control.tracer &&
+         (E->composition.ichemical_buoyancy)) {
+        for(j=0;j<E->composition.ncomp;j++) {
+  	/* TODO: how to scale chemical buoyancy wrt reference density? */
+  	temp2 = E->composition.buoyancy_ratio[j] * temp;
+              for(m=1;m<=E->sphere.caps_per_proc;m++)
+  	      for(i=1;i<=E->lmesh.nno;i++) {
+  		nz = ((i-1) % E->lmesh.noz) + 1;
+  		int gz = E->lmesh.nzs + nz - 1;
+  		if (gz <= E->control.remove_buoyancy_above_znode)
+  		  buoy[m][i] -= temp2 * E->composition.comp_node[m][j][i];
+  	      }
+        }
       }
-    
-    /* chemical buoyancy */
-    if(E->control.tracer &&
-       (E->composition.ichemical_buoyancy)) {
-      for(j=0;j<E->composition.ncomp;j++) {
-	/* TODO: how to scale chemical buoyancy wrt reference density? */
-	temp2 = E->composition.buoyancy_ratio[j] * temp;
-            for(m=1;m<=E->sphere.caps_per_proc;m++)
-	      for(i=1;i<=E->lmesh.nno;i++) {
-		nz = ((i-1) % E->lmesh.noz) + 1;
-		int gz = E->lmesh.nzs + nz - 1;
-		if (gz <= E->control.remove_buoyancy_above_znode)
-		  buoy[m][i] -= temp2 * E->composition.comp_node[m][j][i];
-	      }
-      }
-    }
 #ifdef USE_GGRD
-    /* surface layer Rayleigh modification? */
-    if(E->control.ggrd.ray_control)
-      ggrd_adjust_tbl_rayleigh(E,buoy);
+      /* surface layer Rayleigh modification? */
+      if(E->control.ggrd.ray_control)
+        ggrd_adjust_tbl_rayleigh(E,buoy);
 #endif
-    /* phase change buoyancy */
-    phase_change_apply_410(E, buoy);
-    phase_change_apply_670(E, buoy);
-    phase_change_apply_cmb(E, buoy);
+      /* phase change buoyancy */
+      phase_change_apply_410(E, buoy);
+      phase_change_apply_670(E, buoy);
+      phase_change_apply_cmb(E, buoy);
+    }
 
     /* 
        convert density to buoyancy 

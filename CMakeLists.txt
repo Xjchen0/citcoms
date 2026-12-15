@@ -90,6 +90,7 @@ set(CITCOMS_LIB_SOURCES
     lib/Instructions.cpp
     lib/Interuption.cpp
     lib/Lith_age.cpp
+    lib/Material_models.cpp
     lib/Material_properties.cpp
     lib/Mineral_physics_models.cpp
     lib/Nodal_mesh.cpp

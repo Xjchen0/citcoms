@@ -34,6 +34,7 @@
 
 #include "global_defs.h"
 #include "material_properties.h"
+#include "material_models.h"
 #include "parallel_related.h"
 
 static void read_refstate(struct All_variables *E);
@@ -67,11 +68,12 @@ void mat_prop_allocate(struct All_variables *E)
         E->refstate.dis[i] = 1.0;
     }
 
-    /* reference profile of thermal conductivity */
-    /*E->refstate.thermal_conductivity = (double *) malloc((noz+1)*sizeof(double));*/
-
-    /* reference profile of temperature */
-    /*E->refstate.Tadi = (double *) malloc((noz+1)*sizeof(double));*/
+    /* 1D hydrostatic/adiabatic pressure [Pa] and temperature [K] profiles */
+    const int gnoz = E->mesh.noz;
+    E->refstate.P_adi  = (double *) calloc((size_t)(noz+1),  sizeof(double));
+    E->refstate.T_adi  = (double *) calloc((size_t)(noz+1),  sizeof(double));
+    E->refstate.gP_adi = (double *) calloc((size_t)(gnoz+1), sizeof(double));
+    E->refstate.gT_adi = (double *) calloc((size_t)(gnoz+1), sizeof(double));
 
 }
 
@@ -105,6 +107,9 @@ void reference_state(struct All_variables *E)
         }
         parallel_process_termination();
     }
+
+    /* Compute 1D adiabatic/hydrostatic P_adi [Pa] & T_adi [K] (and optional Perple_X EOS refstate) */
+    material_model_compute_refstate(E);
 
     if(E->parallel.me == 0) {
       if (E->control.eba_dis_scaling)

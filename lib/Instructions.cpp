@@ -45,6 +45,7 @@
 #include "citcom_init.h"
 #include "initial_temperature.h"
 #include "lith_age.h"
+#include "material_models.h"
 #include "material_properties.h"
 #include "output.h"
 #include "output_h5.h"
@@ -958,16 +959,21 @@ void check_settings_consistency(struct All_variables *E)
     if((fabs(E->viscosity.zbase_layer[0]+999) < 1e-5) &&
        (fabs(E->viscosity.zbase_layer[1]+999) < 1e-5)) {
 
-        if(E->viscosity.num_mat != 4)
-            myerror(E,"error: either use z_layer for non dim layer depths, or set num_mat to four");
+        if (material_model_is_active(E) && E->viscosity.num_mat == 1) {
+            /* New ASPECT-compatible material models do not require legacy 4-layer visc0/z_layer */
+            E->viscosity.zbase_layer[0] = E->viscosity.zcmb;
+        } else {
+            if(E->viscosity.num_mat != 4)
+                myerror(E,"error: either use z_layer for non dim layer depths, or set num_mat to four");
 
-        E->viscosity.zbase_layer[0] = E->viscosity.zlith;
-        E->viscosity.zbase_layer[1] = E->viscosity.z410;
-        E->viscosity.zbase_layer[2] = E->viscosity.zlm;
-        E->viscosity.zbase_layer[3] = E->viscosity.zcmb; /* the lowest layers is never checked, really 
+            E->viscosity.zbase_layer[0] = E->viscosity.zlith;
+            E->viscosity.zbase_layer[1] = E->viscosity.z410;
+            E->viscosity.zbase_layer[2] = E->viscosity.zlm;
+            E->viscosity.zbase_layer[3] = E->viscosity.zcmb; /* the lowest layers is never checked, really 
 							    if x3 < zlm, then the last layers gets assigned
 							    i left this in for backward compatibility
 							 */
+        }
     }
 
     if (strcmp(E->output.vtk_format, "binary") == 0) {
@@ -1266,7 +1272,7 @@ void allocate_common_vars(struct All_variables *E)
     E->VI[i][j]  = (float *)        malloc((nno+1)*sizeof(float));
     E->NODE[i][j] = (unsigned int *)malloc((nno+1)*sizeof(unsigned int));
 
-    if(E->viscosity.PDEPV){
+    if(E->viscosity.PDEPV || material_model_is_active(E)){
       E->VIY[i][j]           = (float *)malloc((nno+1)*sizeof(float));
       E->SIGY[i][j]          = (float *)malloc((nno+1)*sizeof(float));
     }

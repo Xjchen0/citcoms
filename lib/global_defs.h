@@ -650,8 +650,13 @@ struct REF_STATE {
     /*double *thermal_conductivity;*/
     double *gravity;
     double *dis;                     /* EarthByte EBA: depth-dependent dissipation number scaling */
-    /*double *Tadi;*/
+    double *P_adi;                   /* 1D hydrostatic/adiabatic pressure [Pa] on local radial nodes (1..lmesh.noz) */
+    double *T_adi;                   /* 1D adiabatic temperature [K] on local radial nodes (1..lmesh.noz) */
+    double *gP_adi;                  /* 1D hydrostatic/adiabatic pressure [Pa] on global radial nodes (1..mesh.noz) */
+    double *gT_adi;                  /* 1D adiabatic temperature [K] on global radial nodes (1..mesh.noz) */
 };
+
+struct MaterialModelState;
 
 
 struct DATA {
@@ -868,6 +873,7 @@ struct All_variables {
     struct CCX element_Ccx;
 
     struct REF_STATE refstate;
+    struct MaterialModelState *mat_model;
 
 
     higher_precision *Eqn_k1[MAX_LEVELS][NCS],*Eqn_k2[MAX_LEVELS][NCS],*Eqn_k3[MAX_LEVELS][NCS];
