@@ -1,5 +1,9 @@
 # Physical Material Models & Perple_X EOS (ASPECT-Compatible)
 
+← Back to [README](../README.md) | Recommended Solvers: **[Modern Stokes & Multigrid Solvers](stokes_solvers.md)**
+
+---
+
 `citcoms_cpp` provides opt-in, SI-unit physical material models adapted from **ASPECT** so that mantle viscosity, yielding, and thermodynamic density can emerge directly from laboratory creep laws, hydrostatic/adiabatic pressure, temperature, strain rate, phase transitions, and Perple_X tables — without requiring artificial depth-layer prefactors (`visc0`).
 
 All legacy CitcomS configurations (`material_model=legacy`, `eos_model=legacy`) remain 100% unchanged by default.
@@ -12,17 +16,17 @@ CitcomS solves dimensionless conservation equations while laboratory flow laws a
 
 | Quantity | CitcomS Variable | SI Conversion Used Internally |
 | :--- | :--- | :--- |
-| Depth | $r^* \in [r_i^*, r_o^*]$ | $z = (r_o^* - r^*) R_0$, where $R_0 = \text{radius}$ (m) |
-| Temperature contrast | `ref_temperature` (from `rayleigh`) | $\Delta T = \text{material\_deltaT}$ if $>0$, else `ref_temperature` |
-| Surface temperature | `surfaceT` ($T_{\text{surf}}^*$) | $T_{\text{surf,K}} = \text{material\_surface\_T\_K}$ if $\ge 0$, else $T_{\text{surf}}^* \Delta T$ |
-| Absolute temperature | $T^*$ (`E->T`) | $T_{\text{K}} = T_{\text{surf,K}} + T^* \Delta T + \Delta T_{\text{adi,corr}}(r)$ |
-| 1D Hydrostatic pressure | `E->refstate.P_adi` | Integrated downward from $P_{\text{surf}}$ via $\mathrm{d}P/\mathrm{d}z = \rho(r) g(r)$ |
-| 1D Adiabatic temperature | `E->refstate.T_adi` | Integrated downward from `material_adiabatic_surface_T` via $\mathrm{d}\ln T/\mathrm{d}z = \alpha g / C_p$ |
-| Dynamic pressure | $P^*$ (`E->P`) | $P_{\text{dyn}} = P^* \cdot \eta_0 \kappa_0 / R_0^2$ |
-| Effective strain rate | `strain_rate_2_inv(..., 1)` ($= 2\dot{\varepsilon}_{II}^*$) | $\dot{\varepsilon}_{II} = \max\!\left(\frac{1}{2}\,\text{EEDOT}\cdot \kappa_0 / R_0^2,\; \dot{\varepsilon}_{\min}\right)$ |
-| Effective viscosity | `E->EVI` ($\eta^*$) | $\eta^* = \eta_{\text{SI}} / \eta_0$, where $\eta_0 = \text{refvisc}$ ($\text{Pa}\cdot\text{s}$) |
+| Depth | $`r^* \in [r_i^*, r_o^*]`$ | $`z = (r_o^* - r^*) R_0`$, where $`R_0 = \text{radius}`$ (m) |
+| Temperature contrast | `ref_temperature` (from `rayleigh`) | $`\Delta T = \text{material\_deltaT}`$ if $>0$, else `ref_temperature` |
+| Surface temperature | `surfaceT` ($`T_{\text{surf}}^*`$) | $`T_{\text{surf,K}} = \text{material\_surface\_T\_K}`$ if $\ge 0$, else $`T_{\text{surf}}^* \Delta T`$ |
+| Absolute temperature | $`T^*`$ (`E->T`) | $`T_{\text{K}} = T_{\text{surf,K}} + T^* \Delta T + \Delta T_{\text{adi,corr}}(r)`$ |
+| 1D Hydrostatic pressure | `E->refstate.P_adi` | Integrated downward from $`P_{\text{surf}}`$ via $`\mathrm{d}P/\mathrm{d}z = \rho(r) g(r)`$ |
+| 1D Adiabatic temperature | `E->refstate.T_adi` | Integrated downward from `material_adiabatic_surface_T` via $`\mathrm{d}\ln T/\mathrm{d}z = \alpha g / C_p`$ |
+| Dynamic pressure | $`P^*`$ (`E->P`) | $`P_{\text{dyn}} = P^* \cdot \eta_0 \kappa_0 / R_0^2`$ |
+| Effective strain rate | `strain_rate_2_inv(..., 1)` ($`= 2\dot{\varepsilon}_{II}^*`$) | $`\dot{\varepsilon}_{II} = \max\left(\frac{1}{2}\,\text{EEDOT}\cdot \kappa_0 / R_0^2,\; \dot{\varepsilon}_{\min}\right)`$ |
+| Effective viscosity | `E->EVI` ($`\eta^*`$) | $`\eta^* = \eta_{\text{SI}} / \eta_0`$, where $`\eta_0 = \text{refvisc}`$ ($\text{Pa}\cdot\text{s}$) |
 
-> **Boussinesq (`dissipation_number=0`) Note**: In Boussinesq runs, `E->T` represents potential temperature without an adiabatic gradient. Set `material_add_adiabat_for_visc=on` (uses the integrated $T_{\text{adi}}(r) - T_{\text{adi}}(r_o)$) or `material_adiabat_grad_for_visc=9.24e-9` (K/Pa) so realistic activation volumes $V_a > 0$ see realistic deep-mantle temperatures. In EBA/ALA runs (`dissipation_number > 0`), leave both off because `E->T` already includes adiabatic heating.
+> **Boussinesq (`dissipation_number=0`) Note**: In Boussinesq runs, `E->T` represents potential temperature without an adiabatic gradient. Set `material_add_adiabat_for_visc=on` (uses the integrated $`T_{\text{adi}}(r) - T_{\text{adi}}(r_o)`$) or `material_adiabat_grad_for_visc=9.24e-9` (K/Pa) so realistic activation volumes $V_a > 0$ see realistic deep-mantle temperatures. In EBA/ALA runs (`dissipation_number > 0`), leave both off because `E->T` already includes adiabatic heating.
 
 ---
 
@@ -33,7 +37,7 @@ Separates a 1D geoid/mineral-physics radial viscosity profile $\eta_r(z)$ from 3
 $$\eta_{\text{visc}}(z, T, C) = \eta_r(z) \cdot \operatorname{clamp}\!\left(\exp\!\left[-\frac{(H/nR)(z)\,\Delta T_{\text{lat}}}{T_{\text{K}}\,T_{\text{adi}}(z)}\right],\; \frac{1}{\Delta\eta_{\max}},\; \Delta\eta_{\max}\right) \cdot \eta_{\text{comp}}(C)$$
 
 - Radial viscosity (`steinberger_radial_visc_file`) uses **log-linear interpolation** over arbitrary depth spacing; lateral enthalpy (`steinberger_lateral_visc_file`) uses linear interpolation.
-- When `steinberger_use_lateral_avg_T=on` (default), `E->Have.T` is refreshed immediately inside every viscosity evaluation so $\Delta T_{\text{lat}} = T_{\text{K}} - \bar{T}_{\text{K}}(r)$ is always up to date; when `off`, $\Delta T_{\text{lat}} = T_{\text{K}} - T_{\text{adi}}(r)$.
+- When `steinberger_use_lateral_avg_T=on` (default), `E->Have.T` is refreshed immediately inside every viscosity evaluation so $`\Delta T_{\text{lat}} = T_{\text{K}} - \bar{T}_{\text{K}}(r)`$ is always up to date; when `off`, $`\Delta T_{\text{lat}} = T_{\text{K}} - T_{\text{adi}}(r)`$.
 - Bundled standard tables live in `data/material_models/steinberger/` (`radial-visc.txt`, `radial-visc-continuous.txt`, `radial-visc-simple.txt`, `temp-viscosity-prefactor.txt`).
 
 ---
@@ -42,18 +46,13 @@ $$\eta_{\text{visc}}(z, T, C) = \eta_r(z) \cdot \operatorname{clamp}\!\left(\exp
 
 Eliminates forced `visc0` depth prefactors completely. Effective viscosity is computed directly in SI units from mineral-physics flow laws:
 
-- **Diffusion creep** ($n=1$):
-  $$\eta_{\text{diff}} = \frac{1}{2} A_{\text{diff}}^{-1} d^{m_{\text{diff}}} \exp\!\left(\frac{E_{\text{diff}} + P V_{\text{diff}}}{R T_{\text{K}}}\right)$$
-- **Dislocation creep** ($n>1$):
-  $$\eta_{\text{disl}} = \frac{1}{2} A_{\text{disl}}^{-1/n} \dot{\varepsilon}_{II}^{(1-n)/n} \exp\!\left(\frac{E_{\text{disl}} + P V_{\text{disl}}}{n R T_{\text{K}}}\right)$$
-- **Flow law combination** (`vp_flow_law`): `composite` ($(\eta_{\text{diff}}^{-1} + \eta_{\text{disl}}^{-1})^{-1}$), `diffusion`, `dislocation`, `minimum` ($\min(\eta_{\text{diff}}, \eta_{\text{disl}})$), or `frank_kamenetskii`.
-- **Optional Peierls creep** (`vp_peierls=off | approximate | exact`): combined in harmonic series with $\eta_{\text{visc}}$; `exact` solves the implicit Peierls equation in log-stress space via Newton-Raphson.
+- **Diffusion creep** ($n=1$): $`\eta_{\text{diff}} = \frac{1}{2} A_{\text{diff}}^{-1} d^{m_{\text{diff}}} \exp\!\left(\frac{E_{\text{diff}} + P V_{\text{diff}}}{R T_{\text{K}}}\right)`$
+- **Dislocation creep** ($n>1$): $`\eta_{\text{disl}} = \frac{1}{2} A_{\text{disl}}^{-1/n} \dot{\varepsilon}_{II}^{(1-n)/n} \exp\!\left(\frac{E_{\text{disl}} + P V_{\text{disl}}}{n R T_{\text{K}}}\right)`$
+- **Flow law combination** (`vp_flow_law`): `composite` ($`(\eta_{\text{diff}}^{-1} + \eta_{\text{disl}}^{-1})^{-1}`$), `diffusion`, `dislocation`, `minimum` ($`\min(\eta_{\text{diff}}, \eta_{\text{disl}})`$), or `frank_kamenetskii`.
+- **Optional Peierls creep** (`vp_peierls=off | approximate | exact`): combined in harmonic series with $`\eta_{\text{visc}}`$; `exact` solves the implicit Peierls equation in log-stress space via Newton-Raphson.
 - **Plasticity / Yielding** (`vp_yield_mechanism=drucker | limiter | none`):
-  - **3D Drucker-Prager** (middle-circumscribing Mohr-Coulomb):
-    $$\sigma_y = \min\!\left(\frac{6 C \cos\phi + 6 P \sin\phi}{\sqrt{3}(3 + \sin\phi)}\,f_y,\; \sigma_{y,\max}\right), \qquad \eta_y = \frac{\sigma_y}{2\dot{\varepsilon}_{II}}$$
-    with optional stabilizing viscous damper (`vp_plastic_damper=on`, `vp_plastic_damper_visc`).
-  - **Stress Limiter** (`vp_yield_mechanism=limiter`):
-    $$\eta_{\text{lim}} = \frac{\sigma_y}{2\dot{\varepsilon}_{\text{ref}}}\left(\frac{\dot{\varepsilon}_{II}}{\dot{\varepsilon}_{\text{ref}}}\right)^{1/n_y - 1}, \qquad \eta_{\text{eff}} = (\eta_{\text{visc}}^{-1} + \eta_{\text{lim}}^{-1})^{-1}$$
+  - **3D Drucker-Prager** (middle-circumscribing Mohr-Coulomb): $`\sigma_y = \min\!\left(\frac{6 C \cos\phi + 6 P \sin\phi}{\sqrt{3}(3 + \sin\phi)}\,f_y,\; \sigma_{y,\max}\right)`$, $`\eta_y = \frac{\sigma_y}{2\dot{\varepsilon}_{II}}`$, with optional stabilizing viscous damper (`vp_plastic_damper=on`, `vp_plastic_damper_visc`).
+  - **Stress Limiter** (`vp_yield_mechanism=limiter`): $`\eta_{\text{lim}} = \frac{\sigma_y}{2\dot{\varepsilon}_{\text{ref}}}\left(\frac{\dot{\varepsilon}_{II}}{\dot{\varepsilon}_{\text{ref}}}\right)^{1/n_y - 1}`$, $`\eta_{\text{eff}} = (\eta_{\text{visc}}^{-1} + \eta_{\text{lim}}^{-1})^{-1}`$.
 - **Smooth $P\text{-}T$ Clapeyron Phase Transitions** (physical replacement for `visc0`):
   - Define 0 or more transitions via `vp_phase_depths`, `vp_phase_widths`, `vp_phase_temps`, `vp_phase_clapeyrons` (Pa/K).
   - Specify multi-composition and multi-phase parameter arrays using `,` between compositions (`background, comp1, ...`) and `|` between phases (`phase0 | phase1 | ...`). A single entry broadcasts automatically.

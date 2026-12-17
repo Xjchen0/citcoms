@@ -1,6 +1,6 @@
 # CitcomS (Modern C++17 Edition)
 
-[![Version: 0.4.0](https://img.shields.io/badge/Version-citcoms__cpp--v0.4.0-brightgreen.svg)](https://github.com/Xjchen0/citcoms/releases/tag/citcoms_cpp-v0.4.0)
+[![Version: 0.5.0](https://img.shields.io/badge/Version-citcoms__cpp--v0.5.0-brightgreen.svg)](https://github.com/Xjchen0/citcoms/releases/tag/citcoms_cpp-v0.5.0)
 [![License: GPL v2](https://img.shields.io/badge/License-GPL%20v2-blue.svg)](COPYING)
 [![C++17](https://img.shields.io/badge/Language-C%2B%2B17-blue.svg)](https://en.cppreference.com/w/cpp/17)
 [![CMake](https://img.shields.io/badge/Build-CMake%20%E2%89%A5%203.16-brightgreen.svg)](https://cmake.org)
@@ -54,8 +54,10 @@ mpirun -np 4 ./CitcomSRegional ../examples/Regional/input.sample
 # Run Global Full-Sphere (12-cap) simulation
 mpirun -np 12 ./CitcomSFull ../examples/Full/input.sample
 
-# Run automated EarthByte & regression verification tests
-cd .. && CITCOMS_BUILD_DIR=./build python3 tests/test_earthbyte_features.py
+# Run automated verification suites (material models, Stokes v2 solvers, EarthByte features)
+cd .. && CITCOMS_BUILD_DIR=./build python3 tests/test_material_models.py
+CITCOMS_BUILD_DIR=./build python3 tests/test_stokes_solvers_v2.py
+CITCOMS_BUILD_DIR=./build python3 tests/test_earthbyte_features.py
 ```
 
 ---

@@ -1,6 +1,6 @@
 # Modernized Stokes & Multigrid Solver Engine
 
-← Back to [README](../README.md)
+← Back to [README](../README.md) | Physical Rheologies: **[Physical Material Models & Perple_X EOS](material_models.md)**
 
 ---
 
